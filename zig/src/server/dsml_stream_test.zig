@@ -755,3 +755,179 @@ test "an XML call after a DSML block that the end token leaves open goes out onc
         }
     }
 }
+
+/// One server for many requests, its replies scripted byte by byte (`ByteText`), each request through the chat route.
+const ByteServer = struct {
+    text: ByteText = .{},
+    backend: ScriptEngine = .{ .ids = &.{}, .pattern = &.{5}, .cut = false },
+    srv: *server.Server = undefined,
+
+    fn init(b: *ByteServer, thinking: bool) !void {
+        b.srv = try server.Server.init(std.testing.allocator, std.testing.io, b.backend.engine(), b.text.text(), .{
+            .served_name = "test-model",
+            .model_ids = &.{"test-model"},
+            .enable_thinking = thinking,
+            .use_drafts = false,
+        }, null);
+    }
+
+    fn deinit(b: *ByteServer) void {
+        b.srv.deinit();
+    }
+
+    const Got = struct { content: []const u8, reasoning: []const u8, calls: usize, finish: []const u8, done: bool, errors: usize };
+
+    /// `answer` through the chat route with the tools above: whole, or streamed in rounds of `pattern` bytes; `single` is
+    /// `parallel_tool_calls: false`. What a client gets: the content and reasoning joined, the calls, the finish reason.
+    fn chat(b: *ByteServer, a: Allocator, answer: []const u8, stream: bool, single: bool, pattern: []const usize) !Got {
+        const ids = try a.alloc(u32, answer.len);
+        for (answer, ids) |c, *id| id.* = c;
+        b.backend.ids = ids;
+        b.backend.pattern = pattern;
+        const body = try std.mem.concat(a, u8, &.{ "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":", if (stream) "true" else "false", if (single) ",\"parallel_tool_calls\":false" else "", ",\"max_tokens\":4096,\"tools\":" ++ tools_json ++ "}" });
+        var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
+        var seen: Seen = .{ .a = a };
+        openai.run(b.srv, a, seen.out(), .{ .conn = &conn }, true, (try json.parse(a, body)).ok);
+        var content: std.ArrayList(u8) = .empty;
+        var reasoning: std.ArrayList(u8) = .empty;
+        var got: Got = .{ .content = "", .reasoning = "", .calls = 0, .finish = "", .done = seen.done, .errors = 0 };
+        if (!stream) {
+            const whole = seen.whole orelse return error.NoReply;
+            if (whole.has("error")) got.errors += 1;
+            const c = whole.get("choices").?.array[0];
+            const m = c.get("message").?;
+            try content.appendSlice(a, m.strField("content") orelse "");
+            try reasoning.appendSlice(a, m.strField("reasoning_content") orelse "");
+            if (m.get("tool_calls")) |t| got.calls = t.array.len;
+            got.finish = c.strField("finish_reason") orelse "";
+        } else for (seen.events.items) |e| {
+            const v = (try json.parse(a, e)).ok;
+            if (v.has("error")) got.errors += 1;
+            const cs = v.get("choices") orelse continue;
+            if (cs.array.len == 0) continue;
+            const d = cs.array[0].get("delta") orelse continue;
+            try content.appendSlice(a, d.strField("content") orelse "");
+            try reasoning.appendSlice(a, d.strField("reasoning_content") orelse "");
+            if (d.get("tool_calls")) |t| got.calls += t.array.len;
+            if (cs.array[0].strField("finish_reason")) |f| got.finish = f;
+        }
+        got.content = content.items;
+        got.reasoning = reasoning.items;
+        return got;
+    }
+};
+
+// A tool-call block too short to hold the DSML block it opens with (patch 0064): before the length guard the final parse
+// sliced past the payload's start. Through the chat route, whole and streamed in rounds of 1, 5, 3-and-4 bytes and in
+// one round, with and without the one-call policy and with and without reasoning first: no call, no error, finish "stop",
+// a stream that ends with [DONE], and the content each kind of client got before (the stream filter hides an unclosed
+// DSML block from its opener on; when it showed nothing the route sends the whole content at the end, unless reasoning
+// went out first; a one-call reply drops the block). The same server then answers the next request.
+test "a reply holding a too-short DSML tool-call block: no call, no error, the content each client got before, and the server answers the next request" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const D = "\u{ff5c}DSML\u{ff5c}";
+    const short = [_][]const u8{
+        "<tool_call><" ++ D ++ " calls></tool_call>",
+        "<tool_call><" ++ D ++ "tool_calls></tool_call>",
+        "Sure: <tool_call> <" ++ D ++ " calls> x </tool_call>",
+        "<TOOL_CALL><" ++ D ++ " calls></TOOL_CALL>",
+        "<|tool_call><" ++ D ++ " calls><tool_call|>",
+        "<ns:tool_call><" ++ D ++ "tool_calls></ns:tool_call>",
+        "<tool_call><" ++ D ++ " calls></" ++ D ++ " calls</tool_call>", // one byte short
+        "<tool_call><" ++ D ++ "tool_calls></" ++ D ++ "tool_calls</tool_call>", // one byte short, V4
+        "P<tool_call><" ++ D ++ " calls></tool_call>",
+    };
+    // streamed with no limit, by case: no reasoning first, then reasoning first
+    const streamed = [2][9][]const u8{
+        .{ short[0], short[1], "Sure: ", "<TOOL_CALL>", short[4], "<ns:tool_call>", short[6], short[7], "P" },
+        .{ "", "", "Sure: ", "<TOOL_CALL>", "", "<ns:tool_call>", "", "", "P" },
+    };
+    const single_whole = [9][]const u8{ "", "", "Sure:", "", "", "", "", "", "P" };
+    const single_stream = [9][]const u8{ "", "", "Sure: ", "", "", "", "", "", "P" };
+    for ([_]bool{ false, true }, 0..) |thinking, ti| {
+        var bs: ByteServer = .{};
+        try bs.init(thinking);
+        defer bs.deinit();
+        for (short, 0..) |t, i| for ([_]bool{ false, true }) |single| for ([_]bool{ false, true }) |stream| {
+            const answer = if (thinking) try std.mem.concat(a, u8, &.{ "r</think>", t }) else t;
+            const want = if (single) (if (stream) single_stream[i] else single_whole[i]) else if (stream) streamed[ti][i] else t;
+            for ([_][]const usize{ &.{1}, &.{5}, &.{ 3, 4 }, &.{answer.len} }, 0..) |pattern, pi| {
+                if (!stream and pi > 0) continue;
+                const g = try bs.chat(a, answer, stream, single, pattern);
+                try std.testing.expectEqual(@as(usize, 0), g.calls);
+                try std.testing.expectEqual(@as(usize, 0), g.errors);
+                try std.testing.expectEqualStrings("stop", g.finish);
+                if (stream) try std.testing.expect(g.done);
+                try std.testing.expectEqualStrings(want, g.content);
+                try std.testing.expectEqualStrings(if (thinking) "r" else "", g.reasoning);
+            }
+        };
+        const next = try bs.chat(a, if (thinking) "r</think>OK" else "OK", false, false, &.{5});
+        try std.testing.expectEqualStrings("OK", next.content);
+        try std.testing.expectEqualStrings("stop", next.finish);
+    }
+}
+
+/// `body` POSTed to `path` through the server's route dispatch over a socket, as a client reads the bytes.
+fn wirePost(a: Allocator, srv: *server.Server, path: []const u8, body: []const u8) ![]const u8 {
+    const linux = std.os.linux;
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM, 0, &fds)) != .SUCCESS) return error.SocketPair;
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(std.heap.page_allocator);
+    const reader = try std.Thread.spawn(.{}, drain, .{ fds[1], &got });
+    var headers = [_]@import("http_conn.zig").Header{.{ .name = "Content-Length", .value = try std.fmt.allocPrint(a, "{d}", .{body.len}) }};
+    var conn: Conn = .{ .fd = fds[0], .peer = "", .buf = try a.dupe(u8, body), .end = body.len, .gpa = a, .headers = &headers, .path = path, .method = "POST", .version = "HTTP/1.1" };
+    @import("routes.zig").dispatch(srv, &conn, a);
+    _ = std.posix.system.close(fds[0]);
+    reader.join();
+    _ = std.posix.system.close(fds[1]);
+    return a.dupe(u8, got.items);
+}
+
+test "the same too-short block over HTTP through the chat, Responses and Messages routes: 200, no call, a normal end, and the next request answered" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const D = "\u{ff5c}DSML\u{ff5c}";
+    var bs: ByteServer = .{};
+    try bs.init(false);
+    defer bs.deinit();
+    const schema = "{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\"}}}";
+    // end_whole: the field of the whole reply that says it ended normally, and its value
+    const Route = struct { path: []const u8, body: []const u8, end_whole: [2][]const u8, end_stream: []const u8, call: []const u8 };
+    for ([_][]const u8{ "<tool_call><" ++ D ++ " calls></tool_call>", "P<tool_call><" ++ D ++ "tool_calls></tool_call>", "OK" }) |answer| {
+        for ([_]bool{ false, true }) |stream| {
+            const st = if (stream) "true" else "false";
+            const routes = [_]Route{
+                .{ .path = "/v1/chat/completions", .body = try std.mem.concat(a, u8, &.{ "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":4096,\"stream\":", st, ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"write\",\"parameters\":", schema, "}}]}" }), .end_whole = .{ "finish_reason", "stop" }, .end_stream = "data: [DONE]", .call = "\"tool_calls\"" },
+                .{ .path = "/v1/responses", .body = try std.mem.concat(a, u8, &.{ "{\"model\":\"test-model\",\"input\":\"x\",\"max_output_tokens\":4096,\"stream\":", st, ",\"tools\":[{\"type\":\"function\",\"name\":\"write\",\"parameters\":", schema, "}]}" }), .end_whole = .{ "status", "completed" }, .end_stream = "response.completed", .call = "\"function_call\"" },
+                .{ .path = "/v1/messages", .body = try std.mem.concat(a, u8, &.{ "{\"model\":\"test-model\",\"max_tokens\":4096,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":", st, ",\"tools\":[{\"name\":\"write\",\"input_schema\":", schema, "}]}" }), .end_whole = .{ "stop_reason", "end_turn" }, .end_stream = "message_stop", .call = "\"tool_use\"" },
+            };
+            for (routes) |r| {
+                const ids = try a.alloc(u32, answer.len);
+                for (answer, ids) |c, *id| id.* = c;
+                bs.backend.ids = ids;
+                bs.backend.pattern = &.{3};
+                const wire = try wirePost(a, bs.srv, r.path, r.body);
+                std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 200 ")) catch |e| {
+                    std.debug.print("{s} stream={}: {s}\n", .{ r.path, stream, wire[0..@min(wire.len, 300)] });
+                    return e;
+                };
+                try std.testing.expect(std.mem.indexOf(u8, wire, r.call) == null);
+                if (stream) {
+                    try std.testing.expect(std.mem.indexOf(u8, wire, r.end_stream) != null);
+                } else {
+                    const body = wire[(std.mem.indexOf(u8, wire, "\r\n\r\n") orelse return error.NoBody) + 4 ..];
+                    const v = (try json.parse(a, body)).ok;
+                    const holder = if (std.mem.eql(u8, r.end_whole[0], "finish_reason")) v.get("choices").?.array[0] else v;
+                    try std.testing.expectEqualStrings(r.end_whole[1], holder.strField(r.end_whole[0]) orelse "");
+                }
+            }
+        }
+    }
+}
