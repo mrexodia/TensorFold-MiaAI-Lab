@@ -6,6 +6,7 @@
 //! Rank 0 runs it; the span rows go into the prompt in place of the image tokens' embeddings.
 const std = @import("std");
 const cuda = @import("cuda");
+const diag = @import("blas_diag.zig");
 const core = @import("core");
 const st = core.safetensors;
 const cublas = @import("cublas.zig");
@@ -252,10 +253,16 @@ pub const Tower = struct {
     pub fn encode(tw: *Tower, g: picture.Grid, patches: []const u16, probe: ?Probe) !u64 {
         const n = g.patches();
         const l = g.n_llm_h * g.n_llm_w;
+        diag.set("vision.reserve", -1);
+        defer diag.reset();
+        defer diag.imageDone();
+        errdefer std.log.err("vision-diag failed stage={s} layer={d} patches={d} cells={d}", .{ diag.stage, diag.layer, n, l });
+        if (diag.trace_vision) std.log.info("vision-diag begin patches={d} cells={d} grid={d}x{d}", .{ n, l, g.n_vit_h, g.n_vit_w });
         const w = try tw.ensure(n, l);
         const s = tw.stream;
         try tw.upload(w.patches, std.mem.sliceAsBytes(patches));
         // the patch embed, then the 2D RoPE tables of this grid
+        diag.set("vision.embed", -1);
         try tw.lt.linearBias(w.patches, false, tw.patch_w, tw.patch_b, w.x, n, patch_in, dim);
         try Probe.call(probe, "embed", 0, w.x, n * dim * 2);
         {
@@ -270,6 +277,7 @@ pub const Tower = struct {
         try Probe.call(probe, "cos", 0, w.cos, n * 32 * 4);
         try Probe.call(probe, "sin", 0, w.sin, n * 32 * 4);
         for (tw.blocks, 0..) |b, i| {
+            diag.set("vision.block", @intCast(i));
             try tw.block(b, w, n);
             try Probe.call(probe, "block", i, w.x, n * dim * 2);
         }
@@ -287,6 +295,7 @@ pub const Tower = struct {
             a.add(@as(c_int, @intCast(g.n_llm_w)));
             try cuda.launch.launch(tw.k_unfold, .{ .grid = .{ .x = blocksFor(unfold_dim * l, 256) }, .block = .{ .x = 256 } }, s, &a);
         }
+        diag.set("vision.aligner1", -1);
         try tw.lt.linearBias(w.unfold, true, tw.al_w1, tw.al_b1, w.a1, l, unfold_dim, model_dim);
         {
             var a: cuda.Args = .{};
@@ -294,15 +303,35 @@ pub const Tower = struct {
             a.add(@as(c_ulonglong, l * model_dim));
             try cuda.launch.launch(tw.k_gelu, .{ .grid = .{ .x = blocksFor(l * model_dim, 256) }, .block = .{ .x = 256 } }, s, &a);
         }
+        diag.set("vision.aligner2", -1);
         try tw.lt.linearBias(w.a1, false, tw.al_w2, tw.al_b2, w.rows, l, model_dim, model_dim);
         try Probe.call(probe, "rows", 0, w.rows, l * model_dim * 2);
+        if (diag.trace_vision) std.log.info("vision-diag enqueued patches={d} cells={d}", .{ n, l });
         return w.rows;
+    }
+
+    /// Preserve ordinary cuBLAS on the healthy path. If it returns an internal error outside capture and the stream
+    /// is still healthy, cuBLASLt provides independently selectable algorithms and can bypass the reproduced
+    /// context-internal module-cache poison. Never hide a sticky/asynchronous CUDA failure.
+    fn linearBf16(tw: *Tower, x: u64, w: u64, out: u64, rows: usize, k: usize, n: usize) !void {
+        tw.blas.linearBf16(x, w, out, rows, k, n) catch |e| {
+            switch (e) {
+                error.CublasFailed => {},
+                else => return e,
+            }
+            var captured: cuda.abi.CaptureStatus = .none;
+            if (tw.d.api.cuStreamIsCapturing(tw.stream.handle, &captured) != 0 or captured != .none) return error.CublasFailed;
+            tw.stream.synchronize() catch return error.CublasFailed;
+            try tw.lt.linearBf16(x, w, out, rows, k, n);
+            std.log.warn("vision cuBLAS recovered through cuBLASLt rows={d} k={d} n={d}", .{ rows, k, n });
+        };
     }
 
     fn block(tw: *Tower, b: Block, w: Work, n: usize) !void {
         const s = tw.stream;
         const count = n * dim;
         try tw.exact.rmsNorm(s, w.x, dim, b.norm1, w.h, dim, n, dim, eps);
+        diag.set("vision.qkv", diag.layer);
         try tw.lt.linearBias(w.h, false, b.wqkv, b.bqkv, w.qkv, n, dim, 3 * dim);
         {
             var a: cuda.Args = .{};
@@ -315,6 +344,7 @@ pub const Tower = struct {
             a.add(@as(c_int, @intCast(n)));
             try cuda.launch.launch(tw.k_rot, .{ .grid = .{ .x = blocksFor(n * heads * 32, 256) }, .block = .{ .x = 256 } }, s, &a);
         }
+        diag.set("vision.fmha", diag.layer);
         try tw.fmha.run(s, w.q32, w.k32, w.v32, w.o32, n, heads);
         {
             var a: cuda.Args = .{};
@@ -323,10 +353,12 @@ pub const Tower = struct {
             a.add(@as(c_ulonglong, count));
             try cuda.launch.launch(tw.k_to_bf16, .{ .grid = .{ .x = blocksFor(count, 256) }, .block = .{ .x = 256 } }, s, &a);
         }
+        diag.set("vision.wo", diag.layer);
         try tw.lt.linearBias(w.h, false, b.wo, b.bo, w.a, n, dim, dim);
         try tw.add(w.x, w.a, count);
         try tw.exact.rmsNorm(s, w.x, dim, b.norm2, w.h, dim, n, dim, eps);
-        try tw.blas.linearBf16(w.h, b.w1, w.gu, n, dim, 2 * inter);
+        diag.set("vision.mlp1", diag.layer);
+        try tw.linearBf16(w.h, b.w1, w.gu, n, dim, 2 * inter);
         {
             var a: cuda.Args = .{};
             a.add(w.gu);
@@ -335,7 +367,8 @@ pub const Tower = struct {
             a.add(@as(c_int, inter));
             try cuda.launch.launch(tw.k_silu_mul, .{ .grid = .{ .x = blocksFor(n * inter, 256) }, .block = .{ .x = 256 } }, s, &a);
         }
-        try tw.blas.linearBf16(w.m, b.w2, w.a, n, inter, dim);
+        diag.set("vision.mlp2", diag.layer);
+        try tw.linearBf16(w.m, b.w2, w.a, n, inter, dim);
         try tw.add(w.x, w.a, count);
     }
 

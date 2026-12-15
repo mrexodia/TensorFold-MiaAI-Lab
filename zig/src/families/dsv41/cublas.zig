@@ -4,6 +4,7 @@
 //! same algorithm.
 const std = @import("std");
 const cuda = @import("cuda");
+const diag = @import("blas_diag.zig");
 
 pub const Status = c_int;
 pub const Handle = ?*opaque {};
@@ -30,6 +31,8 @@ pub const Blas = struct {
     lib: std.DynLib,
     api: Api,
     handle: Handle = null,
+    stream: cuda.Stream,
+    workspace: u64,
 
     /// torch's default cuBLAS workspace on this GPU (the recorded cublasSetWorkspace_v2 size).
     pub const workspace_bytes: usize = 32 << 20;
@@ -42,11 +45,13 @@ pub const Blas = struct {
         inline for (info.field_names, info.field_types) |name, T| {
             @field(api, name) = lib.lookup(T, name) orelse return error.MissingSymbol;
         }
-        var b: Blas = .{ .lib = lib, .api = api };
-        try b.check(api.cublasCreate_v2(&b.handle));
-        try b.check(api.cublasSetStream_v2(b.handle, stream.handle));
-        try b.check(api.cublasSetWorkspace_v2(b.handle, workspace, workspace_bytes));
-        try b.check(api.cublasSetMathMode(b.handle, default_math));
+        diag.init();
+        var b: Blas = .{ .lib = lib, .api = api, .stream = stream, .workspace = workspace };
+        try b.check(api.cublasCreate_v2(&b.handle), "cublasCreate_v2", .{});
+        errdefer _ = api.cublasDestroy_v2(b.handle);
+        try b.check(api.cublasSetStream_v2(b.handle, stream.handle), "cublasSetStream_v2", .{});
+        try b.check(api.cublasSetWorkspace_v2(b.handle, workspace, workspace_bytes), "cublasSetWorkspace_v2", .{});
+        try b.check(api.cublasSetMathMode(b.handle, default_math), "cublasSetMathMode", .{});
         return b;
     }
 
@@ -56,7 +61,13 @@ pub const Blas = struct {
         b.* = undefined;
     }
 
-    fn check(_: *const Blas, s: Status) Error!void {
+    fn check(b: *const Blas, s: Status, api: []const u8, metadata: diag.Call) Error!void {
+        if (s != 0 or diag.tracing()) {
+            var info = metadata;
+            info.workspace = b.workspace;
+            info.workspace_bytes = workspace_bytes;
+            diag.record(b.stream, if (b.handle) |h| @intFromPtr(h) else 0, api, s, info);
+        }
         if (s != 0) {
             std.log.err("cuBLAS status {d}", .{s});
             return error.CublasFailed;
@@ -70,7 +81,7 @@ pub const Blas = struct {
         const one: f32 = 1;
         const zero: f32 = 0;
         const bf16_type: c_int = 14; // CUDA_R_16BF
-        try b.check(b.api.cublasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, w, bf16_type, @intCast(k), x, bf16_type, @intCast(k), &zero, out, bf16_type, @intCast(n), 68, 99));
+        try b.check(b.api.cublasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, w, bf16_type, @intCast(k), x, bf16_type, @intCast(k), &zero, out, bf16_type, @intCast(n), 68, 99), "cublasGemmEx.bf16", .{ .rows = rows, .k = k, .n = n, .x = x, .w = w, .out = out });
     }
 
     /// torch.matmul of x [rows, k] fp32 (row-major) and w [n, k] fp32 transposed: out [rows, n] fp32, as torch issues
@@ -78,7 +89,7 @@ pub const Blas = struct {
     pub fn xwT(b: *const Blas, x: u64, w: u64, out: u64, rows: usize, k: usize, n: usize) Error!void {
         const one: f32 = 1;
         const zero: f32 = 0;
-        try b.check(b.api.cublasSgemm_v2(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, w, @intCast(k), x, @intCast(k), &zero, out, @intCast(n)));
+        try b.check(b.api.cublasSgemm_v2(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, w, @intCast(k), x, @intCast(k), &zero, out, @intCast(n)), "cublasSgemm_v2.xwT", .{ .rows = rows, .k = k, .n = n, .x = x, .w = w, .out = out });
     }
 
     /// torch.matmul of x [rows, k] fp32 (row-major) and v [1, k] fp32 transposed (the DSpark confidence head): out [rows]
@@ -88,6 +99,6 @@ pub const Blas = struct {
     pub fn xv(b: *const Blas, x: u64, v: u64, out: u64, rows: usize, k: usize) Error!void {
         const one: f32 = 1;
         const zero: f32 = 0;
-        try b.check(b.api.cublasSgemm_v2(b.handle, .n, .n, 1, @intCast(rows), @intCast(k), &one, v, 1, x, @intCast(k), &zero, out, 1));
+        try b.check(b.api.cublasSgemm_v2(b.handle, .n, .n, 1, @intCast(rows), @intCast(k), &one, v, 1, x, @intCast(k), &zero, out, 1), "cublasSgemm_v2.xv", .{ .rows = rows, .k = k, .n = 1, .x = x, .w = v, .out = out });
     }
 };

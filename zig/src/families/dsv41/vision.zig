@@ -4,6 +4,8 @@
 //! encode and span rows, vit.zig), which lanes.zig then hands to the text model and to the other ranks.
 const std = @import("std");
 const cuda = @import("cuda");
+const cublas = @import("cublas.zig");
+const diag = @import("blas_diag.zig");
 const lanes = @import("lanes");
 const picture = @import("picture.zig");
 const vit = @import("vit.zig");
@@ -26,6 +28,12 @@ pub const Vision = struct {
     span: cuda.DeviceBuffer, // bf16 [max_span, 5120]: a picture's span rows
     scratch: cuda.DeviceBuffer, // the span's types and rows (Tower.spanRows)
     pil: ?*pil.Pil = null, // the formats picture.zig does not decode (null: no python3 with Pillow here)
+    // Diagnostic-only alternate resources, allocated lazily by an operator's
+    // container-local control file. Text's handle/workspace/graphs never change.
+    private_blas: ?cublas.Blas = null,
+    private_workspace: ?cuda.DeviceBuffer = null,
+    private_generation: usize = 0,
+    private_active: bool = false,
 
     /// The tower on `m`'s stream (its exact kernels and cuBLAS handle, as the tower gate ran them), its weights from
     /// the checkpoint, torch's attention cubin from the kit's vision/, and its workspace for the largest picture.
@@ -59,6 +67,8 @@ pub const Vision = struct {
         v.scratch.free();
         v.span.free();
         v.tower.close();
+        if (v.private_blas) |*b| b.close();
+        if (v.private_workspace) |*w| w.free();
         v.gpa.destroy(v);
     }
 
@@ -117,6 +127,54 @@ pub const Vision = struct {
         }
     }
 
+    /// TF_DS_VISION_BLAS_CONTROL=/tmp/...: absent file or 0 selects the original
+    /// shared resources. N>0 selects a vision-only handle/workspace; a new N
+    /// renews only those private resources. No retry or automatic recovery.
+    fn selectBlas(v: *Vision) !void {
+        const raw = std.c.getenv("TF_DS_VISION_BLAS_CONTROL") orelse return;
+        const path = std.mem.span(raw);
+        if (!std.fs.path.isAbsolute(path)) return error.BadBlasControl;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(v.m.io, path, v.gpa, .limited(64)) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        defer if (bytes) |b| v.gpa.free(b);
+        const mode = if (bytes) |b| try diag.controlMode(b) else 0;
+        if ((mode == 0 and !v.private_active) or
+            (mode > 0 and v.private_active and mode == v.private_generation)) return;
+        const previous = diag.stage;
+        const previous_layer = diag.layer;
+        diag.set("vision.blas-select", -1);
+        defer diag.set(previous, previous_layer);
+        // Vision is not graph-captured, and its lane serializes this switch.
+        // Never invalidate an active capture or destroy text's captured resources.
+        if (try cuda.graph.captureStatus(v.m.stream) != .none) return error.BlasSwitchDuringCapture;
+        try v.m.stream.synchronize();
+        if (mode > 0) {
+            if (v.private_blas == null or mode != v.private_generation) {
+                var workspace = try cuda.DeviceBuffer.alloc(v.m.ctx.d, cublas.Blas.workspace_bytes);
+                errdefer workspace.free();
+                const b = try cublas.Blas.open(v.m.stream, workspace.ptr);
+                if (v.private_blas) |*old| old.close();
+                if (v.private_workspace) |*old| old.free();
+                v.private_blas = b;
+                v.private_workspace = workspace;
+                v.private_generation = mode;
+            }
+            v.tower.blas = &v.private_blas.?;
+            v.tower.lt.handle = @ptrCast(v.private_blas.?.handle);
+            v.tower.lt.workspace = v.private_workspace.?.ptr;
+        } else {
+            v.tower.blas = &v.m.blas;
+            v.tower.lt.handle = @ptrCast(v.m.blas.handle);
+            v.tower.lt.workspace = v.m.ch.blas_ws;
+        }
+        v.private_active = mode > 0;
+        std.log.info("vision-blas-switch mode={d} private={} handle=0x{x} workspace=0x{x}", .{
+            mode, v.private_active, if (v.tower.blas.handle) |h| @intFromPtr(h) else 0, v.tower.lt.workspace,
+        });
+    }
+
     /// A prepared picture's span rows bf16 [tokens, 5120] appended to `out` (the tower on the model's stream, then the
     /// rows to the host); its span's tokens.
     pub fn rows(v: *Vision, payload: []const u8, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !usize {
@@ -128,6 +186,7 @@ pub const Vision = struct {
         if (payload.len != header_bytes + n * vit.patch_in * 2 or g.spanTokens() > max_span) return error.BadImagePayload;
         const body: []align(2) const u8 = @alignCast(payload[header_bytes..]);
         const patches = std.mem.bytesAsSlice(u16, body);
+        try v.selectBlas();
         const at = try v.tower.encode(g, patches, null);
         try v.tower.spanRows(g, at, v.span.ptr, v.scratch.ptr);
         const t = g.spanTokens();

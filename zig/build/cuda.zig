@@ -152,6 +152,12 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     ds_vit.addImport("dsv41", ds_check.import_table.get("dsv41").?);
     ds_vit.addImport("cuda", cuda);
     b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-vit", .root_module = ds_vit }));
+    // Isolated synthetic cuBLASLt failed-module-cache/fallback probe (fault-lab only; no model data).
+    const ds_lt_fault = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/cublaslt_fault_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    ds_lt_fault.addImport("dsv41", ds_check.import_table.get("dsv41").?);
+    ds_lt_fault.addImport("cuda", cuda);
+    const lt_fault = b.addExecutable(.{ .name = "tf-dsv41-cublaslt-fault", .root_module = ds_lt_fault });
+    b.step("cublaslt-fault-probe", "Build the isolated cuBLASLt failed-module-cache probe").dependOn(&b.addInstallArtifact(lt_fault, .{}).step);
     // the 2D split's decode-size exchanges over the RDMA rings on four nodes, word for word against Comm2D's layout
     const ds_ring2d = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/ring2d_check_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     ds_ring2d.addImport("dsv41", ds_check.import_table.get("dsv41").?);
@@ -162,7 +168,9 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     ds_lanes.addImport("dsv41", ds_check.import_table.get("dsv41").?);
     ds_lanes.addImport("cuda", cuda);
     ds_lanes.addImport("lanes", mods.lanes);
-    b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-lanes", .root_module = ds_lanes }));
+    const follower = b.addExecutable(.{ .name = "tf-dsv41-lanes", .root_module = ds_lanes });
+    b.installArtifact(follower);
+    b.step("diagnostic-worker", "Install only the diagnostic follower").dependOn(&b.addInstallArtifact(follower, .{}).step);
     // the GLM port's spill block staging kernel (dsv41_port.cu) against its CPU reference, one GPU
     const ds_port = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/port_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     ds_port.addImport("cuda", cuda);
@@ -219,6 +227,9 @@ fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
 pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.Step) void {
     const host = b.graph.host;
     const cuda = runtime(b, host, .debug, &.{});
+    const diag = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/blas_diag.zig"), .target = host, .optimize = .debug, .link_libc = true });
+    diag.addImport("cuda", cuda);
+    b.step("test-blas-diag", "BLAS diagnostics CPU-only tests").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = diag })).step);
     const mods = family(b, host, .debug, cuda, draft_ids);
     const eng = engines(b, host, .debug, cuda, mods.lanes, mods.nemotron, mods.core);
     for ([_]*std.Build.Module{ cuda, mods.core, mods.lanes, mods.nemotron, eng.api, eng.engines, eng.dsv41, stagger(b, host, .debug) }) |m| step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
