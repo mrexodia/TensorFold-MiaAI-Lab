@@ -19,6 +19,7 @@ const tool_specs = @import("tool_specs.zig");
 const chunk_plan = @import("chunk_plan.zig");
 const log = @import("log.zig");
 const prepare_gate = @import("prepare_gate.zig");
+const tool_streaming = @import("tool_streaming.zig");
 const Value = json.Value;
 const Cx = errors.Cx;
 const Allocator = std.mem.Allocator;
@@ -60,6 +61,8 @@ pub const Config = struct {
     /// TENSORFOLD_PREPARE_FLOOR_GIB: the MemAvailable a prompt's render and tokenization leave at least while others
     /// are in flight (prepare_gate); 0: no gate.
     prepare_floor_gib: f64 = prepare_gate.default_floor_gib,
+    /// TENSORFOLD_TOOL_STREAM: how a stream with tools sends its calls.
+    tool_stream: tool_streaming.Mode = .live,
 };
 
 pub const Server = struct {

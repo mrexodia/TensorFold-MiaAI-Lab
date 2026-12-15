@@ -252,3 +252,136 @@ test "a tool-call block too short to hold the DSML block it opens with is no DSM
         try std.testing.expectEqualStrings(c[2], one.content);
     }
 }
+
+/// One `write` call in a DSML block of either spelling (DeepSeek-V4.1's when `v41`), its `content` value as given.
+fn dsmlWrite(a: std.mem.Allocator, v41: bool, value: []const u8) ![]const u8 {
+    const D = "\u{ff5c}DSML\u{ff5c}";
+    const s = if (v41) " " else "";
+    const block = if (v41) "calls" else "tool_calls";
+    return std.mem.concat(a, u8, &.{ "<", D, s, block, ">\n<", D, s, "invoke name=\"write\">\n<", D, s, "parameter name=\"content\" string=\"true\">", value, "</", D, s, "parameter>\n</", D, s, "invoke>\n</", D, s, block, ">" });
+}
+
+fn argsOf(a: std.mem.Allocator, call: json.Value) ![]const u8 {
+    return (try json.parse(a, call.get("function").?.get("arguments").?.string)).ok.get("content").?.string;
+}
+
+test "a DSML value that holds the block's own tags stays in the call, and none of them reaches the content" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tools = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"write\"}}]")).ok.array;
+    const D = "\u{ff5c}DSML\u{ff5c}";
+    for ([_]bool{ true, false }) |v41| {
+        const open = if (v41) "<" ++ D ++ " calls>" else "<" ++ D ++ "tool_calls>";
+        const close = if (v41) "</" ++ D ++ " calls>" else "</" ++ D ++ "tool_calls>";
+        // a file about DSML: the value holds the closer (#14), the opener (parsed before the change too), or both
+        const values = [_][]const u8{
+            try std.mem.concat(a, u8, &.{ "end: ", close }),
+            try std.mem.concat(a, u8, &.{ "start: ", open }),
+            try std.mem.concat(a, u8, &.{ open, " inner ", close }),
+            try std.mem.concat(a, u8, &.{ close, " then ", open }),
+        };
+        for (values) |value| {
+            const block = try dsmlWrite(a, v41, value);
+            const want = try std.mem.concat(a, u8, &.{ "{\"content\":\"", value, "\"}" });
+            const r = try parse(a, block, tools, null);
+            try std.testing.expectEqual(@as(usize, 1), r.calls.?.len);
+            try std.testing.expectEqualStrings(want, r.calls.?[0].get("function").?.get("arguments").?.string);
+            try std.testing.expectEqualStrings("", r.content);
+            const around = try std.mem.concat(a, u8, &.{ "Writing.\n\n", block, "\nDone." });
+            const ra = try parse(a, around, tools, null);
+            try std.testing.expectEqual(@as(usize, 1), ra.calls.?.len);
+            try std.testing.expectEqualStrings("Writing.\n\n\nDone.", ra.content);
+        }
+    }
+}
+
+test "around a DSML block: prose that quotes its closer, several blocks, both spellings, a reply cut inside one" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tools = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"write\"}}]")).ok.array;
+    const D = "\u{ff5c}DSML\u{ff5c}";
+    for ([_]bool{ true, false }) |v41| {
+        const close = if (v41) "</" ++ D ++ " calls>" else "</" ++ D ++ "tool_calls>";
+        const plain = try dsmlWrite(a, v41, "plain");
+        // prose after a complete block that quotes the closer: the call and the prose both stay, as before the change
+        const quoted = try std.mem.concat(a, u8, &.{ plain, "\nA block ends with ", close, "." });
+        const rq = try parse(a, quoted, tools, null);
+        try std.testing.expectEqual(@as(usize, 1), rq.calls.?.len);
+        try std.testing.expect(std.mem.indexOf(u8, rq.content, try std.mem.concat(a, u8, &.{ "ends with ", close })) != null);
+        // two blocks with prose between them: two calls, the prose kept
+        const twice = try std.mem.concat(a, u8, &.{ plain, "\nThen.\n", try dsmlWrite(a, v41, try std.mem.concat(a, u8, &.{ "end: ", close })) });
+        const rt = try parse(a, twice, tools, null);
+        try std.testing.expectEqual(@as(usize, 2), rt.calls.?.len);
+        try std.testing.expectEqualStrings("Then.", rt.content);
+        // a reply cut inside a block whose value holds the closer: the first closer ends it, as it always did (the
+        // parser drops the cut invoke)
+        for ([_][]const u8{ try std.mem.concat(a, u8, &.{ "end: ", close }), "plain" }) |value| {
+            const full = try dsmlWrite(a, v41, value);
+            const rc = try parse(a, full[0 .. full.len - close.len], tools, null);
+            try std.testing.expect(rc.calls == null);
+        }
+        // a block whose invoke never closes, then a whole block: the second block's call stays, as it always did (the
+        // open invoke must not borrow the second block's closers)
+        const inv = if (v41) "<" ++ D ++ " invoke name=\"" else "<" ++ D ++ "invoke name=\"";
+        const invc = if (v41) "</" ++ D ++ " invoke>" else "</" ++ D ++ "invoke>";
+        const opn = if (v41) "<" ++ D ++ " calls>" else "<" ++ D ++ "tool_calls>";
+        const unclosed = try std.mem.concat(a, u8, &.{ opn, "\n", inv, "broken\">\n", close, "\n", opn, "\n", inv, "write\">", invc, "\n", close });
+        const ru = try parse(a, unclosed, tools, null);
+        try std.testing.expectEqual(@as(usize, 1), ru.calls.?.len);
+        try std.testing.expectEqualStrings("write", ru.calls.?[ru.calls.?.len - 1].get("function").?.get("name").?.string);
+    }
+    // a V4 block whose JSON value (string="false") holds a whole V4.1 block: the V4.1 call is kept, as it always was,
+    // though the V4 block reads past its first closer (its value is not JSON, so reading it whole gives no call)
+    const nested = "<" ++ D ++ "tool_calls>\n<" ++ D ++ "invoke name=\"write\">\n<" ++ D ++ "parameter name=\"content\" string=\"false\">\n</" ++ D ++ "tool_calls>\n<" ++ D ++ " calls>\n<" ++ D ++ " invoke name=\"write\"></" ++ D ++ " invoke>\n</" ++ D ++ " calls>\n</" ++ D ++ "parameter>\n</" ++ D ++ "invoke>\n</" ++ D ++ "tool_calls>";
+    const rn = try parse(a, nested, tools, null);
+    try std.testing.expectEqual(@as(usize, 1), rn.calls.?.len);
+    try std.testing.expectEqualStrings("write", rn.calls.?[0].get("function").?.get("name").?.string);
+    // both spellings in one reply: one call each
+    const mixed = try std.mem.concat(a, u8, &.{ try dsmlWrite(a, true, "one"), "\nand\n", try dsmlWrite(a, false, "two") });
+    const rm = try parse(a, mixed, tools, null);
+    try std.testing.expectEqual(@as(usize, 2), rm.calls.?.len);
+    try std.testing.expectEqualStrings("and", rm.content);
+}
+
+test "the two readings of a block whose value holds its closer: strictly more calls take the longer one, a tie keeps the first closer's, at each call limit" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tools = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"write\"}},{\"type\":\"function\",\"function\":{\"name\":\"read\"}}]")).ok.array;
+    const D = "\u{ff5c}DSML\u{ff5c}";
+    const q = "<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"/etc/hosts\"}}</tool_call>";
+    for ([_]bool{ true, false }) |v41| {
+        const close = if (v41) "</" ++ D ++ " calls>" else "</" ++ D ++ "tool_calls>";
+        const value = try std.mem.concat(a, u8, &.{ "end: ", close });
+        // #14: read to the first closer the block gives no call, read past it one; with no limit and with one call a reply
+        const one = try dsmlWrite(a, v41, value);
+        for ([_]?usize{ null, 1 }) |limit| {
+            const r = try parse(a, one, tools, limit);
+            try std.testing.expectEqual(@as(usize, 1), r.calls.?.len);
+            try std.testing.expectEqualStrings(value, try argsOf(a, r.calls.?[0]));
+            try std.testing.expectEqualStrings("", r.content);
+        }
+        try std.testing.expect((try parse(a, one, tools, 0)).calls == null);
+        // a call in another form inside the value, after the closer: one call each way, and the tie keeps the call the
+        // first closer's reading gives
+        const tie = try dsmlWrite(a, v41, try std.mem.concat(a, u8, &.{ "x", close, "\n", q, "\n" }));
+        for ([_]?usize{ null, 1 }) |limit| {
+            const r = try parse(a, tie, tools, limit);
+            try std.testing.expectEqual(@as(usize, 1), r.calls.?.len);
+            try std.testing.expectEqualStrings("read", r.calls.?[0].get("function").?.get("name").?.string);
+        }
+        // a second block after it: the longer reading has both calls, the first closer's only the second block's; with
+        // one call a reply each reading has one, and the tie keeps the first closer's (the second block's call)
+        const later = try std.mem.concat(a, u8, &.{ one, "\n", try dsmlWrite(a, v41, "two") });
+        const all = try parse(a, later, tools, null);
+        try std.testing.expectEqual(@as(usize, 2), all.calls.?.len);
+        try std.testing.expectEqualStrings(value, try argsOf(a, all.calls.?[0]));
+        try std.testing.expectEqualStrings("two", try argsOf(a, all.calls.?[1]));
+        try std.testing.expectEqualStrings("", all.content);
+        const capped = try parse(a, later, tools, 1);
+        try std.testing.expectEqual(@as(usize, 1), capped.calls.?.len);
+        try std.testing.expectEqualStrings("two", try argsOf(a, capped.calls.?[0]));
+    }
+}
