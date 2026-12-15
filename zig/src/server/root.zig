@@ -22,6 +22,7 @@ test {
     _ = @import("reply_text.zig");
     _ = @import("tool_parse.zig");
     _ = @import("tool_stream.zig");
+    _ = @import("output_diagnostics.zig");
     _ = @import("dsml_stream_test.zig");
     _ = @import("dsml_hold_test.zig");
     _ = @import("dsml_fuzz_test.zig");
