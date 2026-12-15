@@ -49,9 +49,10 @@ pub fn main(init: std.process.Init) !u8 {
     // four ranks: the exact 2D split (node g = TP2 rank g % 2 of pair g / 2); the file is still rank g of 4
     const split: dsv41.plan.Split = if (world == 4) .{ .rank = rank % 2, .world = 2, .pair = rank / 2, .parity = parity } else .{ .rank = rank, .world = world };
     const cfg = try dsv41.Config.read(a, io, args[1]);
-    const want = try dsv41.plan.wants(a, cfg, split, dspark);
     var sh = try dsv41.checkpoint.Shards.open(gpa, io, args[1]);
     defer sh.close(io);
+    // A mixed pack (EAQ v1.1) plans its BF16 `.weight` linears as plain entries instead of EXL3 parts.
+    const want = try dsv41.plan.wantsShards(a, cfg, split, dspark, &sh);
 
     // every entry's layout first, and from the layouts the index: a missing tensor or a layout the split does not
     // expect stops before a byte is written
@@ -70,6 +71,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (x.dtype) |d| bad = bad or d != s.dtype;
         if (x.k16) |k| bad = bad or dim(s.*, 0) != k;
         if (x.n16) |n| bad = bad or dim(s.*, 1) != n;
+        if (x.plain) bad = bad or s.rank != 2 or s.dtype != .bf16 or s.shape[0] != x.n or s.shape[1] != x.k;
         if (bad) {
             std.debug.print("{s}: the checkpoint's {t} {any} is not the split's\n", .{ x.key, s.dtype, s.shape[0..s.rank] });
             return 1;
