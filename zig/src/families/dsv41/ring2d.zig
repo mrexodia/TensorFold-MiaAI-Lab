@@ -8,6 +8,7 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const rdma = @import("rdma.zig");
+const rdma_env = @import("rdma_env.zig");
 const Comm = @import("comm.zig").Comm;
 
 pub const Rings = struct {
@@ -24,11 +25,18 @@ pub const Rings = struct {
         if (g >= 4 or comm.world != 4) return error.NotFourNodes;
         const r = g % 2;
         const p = g / 2;
-        const all4 = try rdma.Ring.create(gpa, d, k, devices, g, 4, s);
+        const cpus = rdma_env.proxyCpus();
+        var s4 = s;
+        s4.cpu = cpus[0];
+        var sc = s;
+        sc.cpu = cpus[1];
+        var sr = s;
+        sr.cpu = cpus[2];
+        const all4 = try rdma.Ring.create(gpa, d, k, devices, g, 4, s4);
         errdefer all4.destroy(gpa);
-        const col = try rdma.Ring.create(gpa, d, k, devices, p, 2, s); // members (r, 0), (r, 1): ring rank = pair
+        const col = try rdma.Ring.create(gpa, d, k, devices, p, 2, sc); // members (r, 0), (r, 1): ring rank = pair
         errdefer col.destroy(gpa);
-        const pair = try rdma.Ring.create(gpa, d, k, devices, r, 2, s); // members (0, p), (1, p): ring rank = TP2 rank
+        const pair = try rdma.Ring.create(gpa, d, k, devices, r, 2, sr); // members (0, p), (1, p): ring rank = TP2 rank
         errdefer pair.destroy(gpa);
         // this node's infos: the four-node ring's toward each node, the column pair's and the row pair's toward each member
         const per = @sizeOf(rdma.Info);
