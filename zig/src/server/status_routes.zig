@@ -115,19 +115,47 @@ pub fn putKvParts(a: Allocator, o: *json.Object, k: api.KvParts) Allocator.Error
 
 pub fn models(srv: *Server, conn: *Conn, a: Allocator) !void {
     const created = std.Io.Clock.real.now(srv.io).toSeconds();
-    const data = try a.alloc(Value, srv.config.model_ids.len);
-    for (srv.config.model_ids, data) |id, *slot| {
+    const snap = try srv.cvecs.snapshot(srv.gpa, srv.io);
+    defer {
+        for (snap.entries) |e| e.release();
+        srv.gpa.free(snap.entries);
+        if (snap.default_name) |d| srv.gpa.free(d);
+    }
+    var list: std.ArrayList(Value) = .empty;
+    for (srv.config.model_ids) |id| {
         const m = try json.newObject(a);
         try m.put(a, "id", .{ .string = id });
         try m.put(a, "object", .{ .string = "model" });
         try m.put(a, "created", try json.intValue(a, created));
         try m.put(a, "owned_by", .{ .string = "tensorfold" });
-        if (srv.info.context_window > 0) try m.put(a, "max_model_len", try json.intValue(a, srv.info.context_window)); // the window one request may use
-        slot.* = .{ .object = m };
+        if (srv.info.context_window > 0) try m.put(a, "max_model_len", try json.intValue(a, srv.info.context_window));
+        try list.append(a, .{ .object = m });
+    }
+    // Advertise <served_name>@<preset> aliases for startup-registered control vectors (docs/protocol.md §1.4).
+    for (snap.entries) |e| {
+        if (e.ephemeral) continue;
+        const alias_id = try std.fmt.allocPrint(a, "{s}@{s}", .{ srv.config.served_name, e.name });
+        const m = try json.newObject(a);
+        try m.put(a, "id", .{ .string = alias_id });
+        try m.put(a, "object", .{ .string = "model" });
+        try m.put(a, "created", try json.intValue(a, created));
+        try m.put(a, "owned_by", .{ .string = "tensorfold" });
+        if (srv.info.context_window > 0) try m.put(a, "max_model_len", try json.intValue(a, srv.info.context_window));
+        try list.append(a, .{ .object = m });
+    }
+    if (snap.default_name != null) {
+        const stock_id = try std.fmt.allocPrint(a, "{s}@stock", .{srv.config.served_name});
+        const m = try json.newObject(a);
+        try m.put(a, "id", .{ .string = stock_id });
+        try m.put(a, "object", .{ .string = "model" });
+        try m.put(a, "created", try json.intValue(a, created));
+        try m.put(a, "owned_by", .{ .string = "tensorfold" });
+        if (srv.info.context_window > 0) try m.put(a, "max_model_len", try json.intValue(a, srv.info.context_window));
+        try list.append(a, .{ .object = m });
     }
     const o = try json.newObject(a);
     try o.put(a, "object", .{ .string = "list" });
-    try o.put(a, "data", .{ .array = data });
+    try o.put(a, "data", .{ .array = list.items });
     routes.sendValue(conn, a, 200, .{ .object = o });
 }
 

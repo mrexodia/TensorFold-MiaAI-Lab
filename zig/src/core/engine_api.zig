@@ -3,6 +3,15 @@ const std = @import("std");
 const lanes = @import("lanes");
 const Allocator = std.mem.Allocator;
 
+pub const glp_container = lanes.glp_container;
+pub const glp_v4 = lanes.glp_v4;
+pub const glp_safetensors = lanes.glp_safetensors;
+pub const diagnostics_api = lanes.diagnostics;
+pub const DiagnosticsMeta = diagnostics_api.ModelMeta;
+pub const DiagOp = diagnostics_api.DiagOp;
+pub const DiagResult = diagnostics_api.DiagResult;
+pub const DiagnosticsBackend = diagnostics_api.DiagnosticsBackend;
+
 /// The server's name for one request, unique while the process lives.
 pub const Id = u64;
 
@@ -91,6 +100,8 @@ pub const Request = struct {
     structure: ?Structure = null,
     /// Stop a short exact cycle while the think block is open.
     loop_guard: bool = false,
+    /// Optional per-request GLP control vector (borrowed until finished event).
+    control_vector: ?*const glp_v4.ControlVector = null,
 
     /// What the prompt cache matches and keeps under: `cache_key`, or the prompt when it has none.
     pub fn cacheKey(r: *const Request) []const u32 {
@@ -414,6 +425,10 @@ pub const Engine = struct {
         keepalive: ?*const fn (ctx: *anyopaque) ?keepalive.Target = null,
         /// One logit per label, and the vocabulary logsumexp. Null until a family scores decisions.
         score: ?*const fn (ctx: *anyopaque, prompt: []const u32, labels: []const u32, logits: []f64) error{Failed}!f64 = null,
+        /// Diagnostics metadata for Tier 1/2 routes; null when unsupported.
+        diagnostics_meta: ?*const fn (ctx: *anyopaque) ?DiagnosticsMeta = null,
+        /// Execute a synchronous Tier 2 diagnostics op (capture or logprobs) on the engine thread.
+        diagnostics_op: ?*const fn (ctx: *anyopaque, gpa: Allocator, op: *const DiagOp) DiagResult = null,
     };
 
     pub fn info(e: Engine) Info {
@@ -441,6 +456,16 @@ pub const Engine = struct {
     pub fn score(e: Engine, prompt: []const u32, labels: []const u32, logits: []f64) error{ Failed, Unsupported }!f64 {
         const f = e.vtable.score orelse return error.Unsupported;
         return f(e.ctx, prompt, labels, logits);
+    }
+
+    pub fn diagnosticsMeta(e: Engine) ?DiagnosticsMeta {
+        const f = e.vtable.diagnostics_meta orelse return null;
+        return f(e.ctx);
+    }
+
+    pub fn diagnosticsOp(e: Engine, gpa: Allocator, op: *const DiagOp) DiagResult {
+        const f = e.vtable.diagnostics_op orelse return .{ .err = "diagnostics endpoints are not supported by this engine" };
+        return f(e.ctx, gpa, op);
     }
 };
 

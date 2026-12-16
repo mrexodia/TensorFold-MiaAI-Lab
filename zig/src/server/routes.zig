@@ -10,6 +10,7 @@ const anthropic = @import("anthropic.zig");
 const tokens = @import("tokens.zig");
 const decisions = @import("decisions.zig");
 const status = @import("status_routes.zig");
+const diag_routes = @import("diagnostics_routes.zig");
 const Server = @import("server.zig").Server;
 const Conn = http_conn.Conn;
 const Allocator = std.mem.Allocator;
@@ -24,7 +25,12 @@ pub fn dispatch(srv: *Server, conn: *Conn, a: Allocator) void {
     if (std.mem.eql(u8, m, "POST")) return post(srv, conn, a);
     if (std.mem.eql(u8, m, "DELETE")) {
         discardBody(conn, a);
-        return responses.delete(srv, conn, a, responses.route(auth.routePath(conn.path)));
+        const route = auth.routePath(conn.path);
+        if (std.mem.startsWith(u8, route, diag_routes.delete_prefix)) {
+            const raw_name = route[diag_routes.delete_prefix.len..];
+            if (raw_name.len > 0) return diag_routes.deleteControlVector(srv, conn, a, raw_name);
+        }
+        return responses.delete(srv, conn, a, responses.route(route));
     }
     const message = std.fmt.allocPrint(a, "Unsupported method ({s})", .{http_conn.pyRepr(a, m) catch m}) catch return;
     conn.sendError(a, 501, message, null) catch {};
@@ -49,6 +55,8 @@ fn get(srv: *Server, conn: *Conn, a: Allocator) void {
     if (std.mem.eql(u8, route, "/dashboard")) return status.dashboard(srv, conn, a);
     if (std.mem.eql(u8, route, "/stats")) return status.stats(srv, conn, a);
     if (route.len == 0 or std.mem.eql(u8, route, "/health")) return status.health(srv, conn, a) catch {};
+    if (std.mem.eql(u8, route, "/v1/control_vectors") or std.mem.eql(u8, route, "/control_vectors")) return diag_routes.listControlVectors(srv, conn, a);
+    if (std.mem.eql(u8, route, "/v1/diagnostics/info") or std.mem.eql(u8, route, "/diagnostics/info")) return diag_routes.info(srv, conn, a);
     if (std.mem.endsWith(u8, route, "/models")) return status.models(srv, conn, a) catch {};
     unknown(conn, a);
 }
@@ -60,6 +68,9 @@ fn discardBody(conn: *Conn, a: Allocator) void {
 
 fn post(srv: *Server, conn: *Conn, a: Allocator) void {
     const route = auth.routePath(conn.path);
+    if (std.mem.eql(u8, route, "/v1/diagnostics/control_vectors") or std.mem.eql(u8, route, "/diagnostics/control_vectors")) return diag_routes.registerControlVector(srv, conn, a);
+    if (std.mem.eql(u8, route, "/v1/diagnostics/capture") or std.mem.eql(u8, route, "/diagnostics/capture")) return diag_routes.capture(srv, conn, a);
+    if (std.mem.eql(u8, route, "/v1/diagnostics/logprobs") or std.mem.eql(u8, route, "/diagnostics/logprobs")) return diag_routes.logprobs(srv, conn, a);
     if (std.mem.endsWith(u8, route, "/decisions")) return decisions.post(srv, conn, a);
     if (anthropic.route(conn.path)) return anthropic.post(srv, conn, a);
     if (responses.route(route)) |rid| if (rid.len == 0) return responses.post(srv, conn, a);

@@ -64,6 +64,8 @@ pub fn main(init: std.process.Init) !u8 {
         .engine = opened.engine,
         .text = text.text(),
         .served = hub.servedName(args.name, args.model, dir),
+        .model_dir = dir,
+        .engine_version = @import("build_options").version,
         .sampling = try sampling(a, io, dir, args),
         .environ = init.environ_map,
         .started = started,

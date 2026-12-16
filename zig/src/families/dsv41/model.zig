@@ -33,6 +33,7 @@ const pool_mod = @import("pool.zig");
 const shard = @import("shard.zig");
 const shard_ops = @import("shard_ops.zig");
 const prompt_rows = @import("prompt_rows.zig");
+const tri_basic = @import("tri_basic.zig");
 
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
 pub const chunk_rows = 2048;
@@ -165,6 +166,12 @@ pub const Model = struct {
     request_cap: usize = 0,
     window_cap: usize = 0,
     kvs: ?shard_ops.KvShard = null,
+    // GLP control-vector GPU cache, active post-layer hook, and decode_only position scratch
+    cvec_cache: cuda.control_vector.GpuCache = .{},
+    cvec_hook: ?cuda.control_vector.Hook = null,
+    cvec_segs: [max_streams]cuda.control_vector.Hook.SegVec = undefined,
+    cvec_pos_buf: ?cuda.DeviceBuffer = null,
+    cvec_pos_host: []i32 = &.{},
 
     /// Loads rank o.rank's weights from the lane's rank cache, links the ranks (rank 0 listens on o.port), opens NCCL
     /// and sets up every buffer. Needs `ctx` current on this thread.
@@ -221,6 +228,10 @@ pub const Model = struct {
         m.two = null;
         m.rdma_rings = null;
         m.kvs = null;
+        m.cvec_cache = .{};
+        m.cvec_hook = null;
+        m.cvec_pos_buf = null;
+        m.cvec_pos_host = try a.alloc(i32, chunk_rows);
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
@@ -530,6 +541,8 @@ pub const Model = struct {
     pub fn close(m: *Model) void {
         m.joinAhead();
         m.stream.synchronize() catch {};
+        if (m.cvec_pos_buf) |*b| b.free();
+        m.cvec_cache.deinit(m.gpa);
         if (m.img_buf) |*b| b.free();
         m.spans.deinit(m.gpa);
         if (m.graphs) |*g| g.deinit();
@@ -1141,6 +1154,10 @@ pub const Model = struct {
     /// the decoder's first layer). A chunk that reaches the head leaves the logits of its last row in ch.head_g and,
     /// drafting, its DSpark taps absorbed into the slot's drafter rings. True when it reached the head.
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize) !bool {
+        return m.fillChunkDiag(seq, start, n, replay, true);
+    }
+
+    pub fn fillChunkDiag(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, run_head: bool) !bool {
         if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
         const e = &m.eng;
         const c = e.c;
@@ -1243,14 +1260,41 @@ pub const Model = struct {
             try prompt.gather(e, ch, ch.pm, ch.gm);
             if (pt) |t| try t.mark(m.stream, .gather_m);
             prompt.endLayer(ch);
+            if (m.cvec_hook) |*hk| {
+                if (hk.activeAtLayer(@intCast(li))) {
+                    if (ch.pending) {
+                        try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, c.hidden);
+                        ch.pending = false;
+                    }
+                    var eff_hk = hk.*;
+                    if (eff_hk.steer_from_pos >= 0) {
+                        const sfp: usize = @intCast(eff_hk.steer_from_pos);
+                        if (ch.start + ch.n <= sfp) {
+                            eff_hk.vec = null;
+                            eff_hk.seg_vecs = &.{};
+                        } else if (ch.start >= sfp) {
+                            eff_hk.steer_from_pos = -1;
+                            eff_hk.row_pos_dev = 0;
+                        } else {
+                            if (m.cvec_pos_buf == null) m.cvec_pos_buf = try cuda.DeviceBuffer.alloc(m.ctx.d, chunk_rows * 4);
+                            for (0..ch.n) |r| m.cvec_pos_host[r] = @intCast(ch.start + r);
+                            try m.ctx.d.check(m.ctx.d.api.cuMemcpyHtoDAsync_v2(m.cvec_pos_buf.?.ptr, m.cvec_pos_host.ptr, ch.n * 4, m.stream.handle), "cuMemcpyHtoDAsync(cvec_pos)");
+                            eff_hk.row_pos_dev = m.cvec_pos_buf.?.ptr;
+                        }
+                    }
+                    _ = try eff_hk.runBf16(m.stream, @intCast(li), ch.h, null, ch.n, c.hc, c.hidden);
+                }
+            }
         }
-        try prompt.head(e, ch);
-        if (pt) |t| try t.mark(m.stream, .head);
-        if (m.dr) |*dr| {
-            // its taps (the tap layers side by side) into the slot's drafter rings
-            const dw = c.hidden;
-            for (0..c.dspark_taps.slice().len) |j| try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j), dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, ch.n);
-            try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, ch.n, ch.start);
+        if (run_head) {
+            try prompt.head(e, ch);
+            if (pt) |t| try t.mark(m.stream, .head);
+            if (m.dr) |*dr| {
+                // its taps (the tap layers side by side) into the slot's drafter rings
+                const dw = c.hidden;
+                for (0..c.dspark_taps.slice().len) |j| try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j), dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, ch.n);
+                try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, ch.n, ch.start);
+            }
         }
         // no synchronize: the next chunk's host steps (its first Engram layer's hashing, table reads and decode, ~0.14 s
         // at 2,048 rows) run while this chunk's kernels do; readers of the results (the prompt's logits) synchronize.
@@ -1260,6 +1304,51 @@ pub const Model = struct {
             try t.finish();
         }
         return true;
+    }
+
+    /// Project row `row` of the current prompt chunk through collapse_norm + lm_head + allGather into ch.head_g.
+    pub fn headRow(m: *Model, row: usize) !void {
+        try prompt.headRow(&m.eng, &m.ch, row);
+    }
+
+    /// Clear any active control vector / capture hook.
+    pub fn clearControlVector(m: *Model) void {
+        m.cvec_hook = null;
+    }
+
+    /// Activate a single control vector and/or capture plan for the next forward pass.
+    pub fn setSingleControlVector(m: *Model, vec: ?*const cuda.control_vector.GpuVector, steer_from_pos: i32, capture: ?*const cuda.control_vector.CapturePlan) !void {
+        if (vec == null and capture == null) {
+            m.cvec_hook = null;
+            return;
+        }
+        const ops = try m.cvec_cache.getOps(m.ctx.d);
+        m.cvec_hook = .{
+            .ops = ops,
+            .vec = vec,
+            .steer_from_pos = steer_from_pos,
+            .capture = capture,
+        };
+    }
+
+    /// Activate per-window control vectors for a concurrent decode round.
+    pub fn setSegControlVectors(m: *Model, segs: []const cuda.control_vector.Hook.SegVec) !void {
+        var any_active = false;
+        for (segs) |sv| if (sv.vec) |v| if (!v.is_noop) {
+            any_active = true;
+            break;
+        };
+        if (!any_active) {
+            m.cvec_hook = null;
+            return;
+        }
+        if (segs.len > m.cvec_segs.len) return error.TooManyStreams;
+        const ops = try m.cvec_cache.getOps(m.ctx.d);
+        @memcpy(m.cvec_segs[0..segs.len], segs);
+        m.cvec_hook = .{
+            .ops = ops,
+            .seg_vecs = m.cvec_segs[0..segs.len],
+        };
     }
 
     /// The prompt's logits (its last row's, the ranks' columns in rank order) after a fill's last chunk.
@@ -1276,7 +1365,8 @@ pub const Model = struct {
         const e = &m.eng;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
-        try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, if (m.graphs) |*g| g else null);
+        const active_hook: ?*const cuda.control_vector.Hook = if (m.cvec_hook) |*hk| (if (hk.anyActive()) hk else null) else null;
+        try round.forwardHook(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, if (m.graphs) |*g| g else null, active_hook);
         if (m.prof) {
             m.t_enqueue = m.now() - t0;
             try m.stream.synchronize();

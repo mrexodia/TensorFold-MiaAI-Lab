@@ -37,6 +37,8 @@ pub const Input = struct {
     token_ids: bool = false,
     /// The image parts' bytes in prompt order (their placeholders in the messages' text), for an engine with vision.
     images: []const []const u8 = &.{},
+    /// Optional resolved Tier 1 control vector (borrowed until reply completes).
+    control_vector: ?*const api.glp_v4.ControlVector = null,
 };
 
 /// A streamed piece: content text (a string) or a delta object (reasoning or tool calls). ``call`` says whether the
@@ -197,10 +199,14 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     const sampling = try srv.resolveSampling(cx, f, input.temperature, rendered.ids);
     const draft_field = f.get("draft");
     const drafts = srv.config.use_drafts and !(draft_field != null and draft_field.? == .bool and !draft_field.?.bool);
+    const cache_key = if (input.control_vector) |cv|
+        try saltCacheKey(a, if (rendered.cache_key.len > 0) rendered.cache_key else rendered.ids, cv.runtime_digest)
+    else
+        rendered.cache_key;
     var request: api.Request = .{
         .prompt = rendered.ids,
         .images = rendered.images,
-        .cache_key = rendered.cache_key,
+        .cache_key = cache_key,
         .cache_media = rendered.media,
         .max_tokens = @intCast(@min(limit, std.math.maxInt(u32))),
         .sampling = sampling,
@@ -212,6 +218,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         // a cut just before the conversation's own text: fresh sessions resume their whole harness
         .chunks = try chunk_plan.withCut(a, try srv.chunks.starts(a, rendered.ids), if (srv.chunks.step > 0) @intCast(@max(system_len, 1) - 1) else 0, rendered.ids.len, srv.chunks.min_chunk),
         .tools_json = if (input.tools.len > 0) try json.stringify(a, .{ .array = @constCast(input.tools) }, .{ .ascii = false }) else "",
+        .control_vector = input.control_vector,
     };
     try srv.checkFeatures(cx, f, input.tools.len > 0, thinking, rendered.ids, input.tools, &request);
     if (thinking) {
@@ -306,6 +313,24 @@ fn promptBytes(input: Input) usize {
 /// Give back a foreground request's preparing count: at its submit, or when it is never generated.
 pub fn release(srv: *Server, preparing: bool) void {
     if (preparing) _ = srv.preparing.fetchSub(1, .acq_rel);
+}
+
+/// Salt a prompt cache key with a control vector's runtime_digest (keeping bit 31 clear so it never collides with picture_ids >= 0x8000_0000 and bit 30 set so it never collides with vocab token IDs).
+fn saltCacheKey(a: Allocator, base: []const u32, digest: [64]u8) Allocator.Error![]const u32 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("tf-cvec-cache-salt-v1:");
+    h.update(&digest);
+    var sum: [32]u8 = undefined;
+    h.final(&sum);
+    const k0 = std.mem.readInt(u32, sum[0..4], .little);
+    const k1 = std.mem.readInt(u32, sum[4..8], .little);
+    const out = try a.alloc(u32, base.len);
+    for (base, out, 0..) |tok, *slot, idx| {
+        const mix: u32 = k0 ^ (k1 *% @as(u32, @truncate(idx +% 1)));
+        const masked = (tok ^ mix) & 0x3FFF_FFFF;
+        slot.* = if (tok >= 0x8000_0000) (0x8000_0000 | masked) else (0x4000_0000 | masked);
+    }
+    return out;
 }
 
 /// The text a stream has sent: Python's ``streamed = visible``, grown by its delta while it only grows.

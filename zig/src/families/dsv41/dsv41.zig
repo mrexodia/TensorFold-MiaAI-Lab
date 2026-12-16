@@ -59,6 +59,7 @@ pub const rank_wire = @import("rank_wire.zig");
 pub const fingerprint = @import("fingerprint.zig");
 pub const rank_identity = @import("rank_identity.zig");
 pub const shard_ring = @import("shard_ring.zig");
+pub const cuda_diag = @import("cuda_diag.zig");
 
 test {
     // every declaration of every file, so functions no test calls are still compiled
@@ -116,6 +117,7 @@ test {
     refAll(fingerprint);
     refAll(rank_identity);
     refAll(shard_ring);
+    refAll(cuda_diag);
     // rank_identity.gather over the real Options and Model (it takes them as anytype to stay host-testable alone)
     _ = &struct {
         fn f(gpa: @import("std").mem.Allocator, io: @import("std").Io, o: model.Options, m: *model.Model, x: rank_identity.Extra) !rank_identity.Gathered {

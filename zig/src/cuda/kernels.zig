@@ -37,6 +37,7 @@ pub const dsv41_rdma: []const u8 = if (available) &Blob("fatbin_dsv41_rdma").byt
 /// The GLM port's spill block staging (dsv41_port.cu; families/dsv41/port_kernels.zig). Opt in: embedded only by a
 /// build with -Dport_kernels, else empty (Port.load: error.NoPortKernels).
 pub const dsv41_port: []const u8 = if (available and options.has_dsv41_port) &Blob("fatbin_dsv41_port").bytes else &.{};
+pub const control_vector: []const u8 = if (available) &Blob("fatbin_control_vector").bytes else &.{};
 
 /// Symbols in the gdn image as cuobjdump lists them for the built fatbin (named namespace tf_gdn).
 pub const gdn_symbols = struct {

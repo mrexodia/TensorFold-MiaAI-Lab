@@ -11,6 +11,8 @@ const model_text = @import("model_text.zig");
 const server_mod = @import("server.zig");
 const prepare_gate = @import("prepare_gate.zig");
 const tool_streaming = @import("tool_streaming.zig");
+const cvec_store = @import("control_vector_store.zig");
+const diag_routes = @import("diagnostics_routes.zig");
 const Allocator = std.mem.Allocator;
 const posix = std.posix;
 
@@ -67,6 +69,8 @@ pub const Setup = struct {
     engine: api.Engine,
     text: model_text.Text,
     served: []const u8,
+    model_dir: []const u8 = "",
+    engine_version: []const u8 = "dev",
     /// Sampling defaults from generation_config.json and the flags, as a JSON object; null: greedy.
     sampling: ?json.Value = null,
     environ: ?*const std.process.Environ.Map = null,
@@ -135,12 +139,15 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
             return 1;
         },
         .tool_stream = toolStream(s.environ) orelse return 1,
+        .model_dir = s.model_dir,
+        .engine_version = s.engine_version,
     };
     const srv = server_mod.Server.init(gpa, io, s.engine, s.text, config, if (store.enabled()) &store else null) catch {
         std.debug.print("tensorfold: the server could not start\n", .{});
         return 1;
     };
     defer srv.deinit();
+    if (!loadStartupControlVectors(gpa, io, a, srv, args)) return 1;
     if (args.loop_guard and !srv.info.loop_guard) {
         std.debug.print("tensorfold: --loop-guard is not supported by this native engine\n", .{});
         return 2;
@@ -213,6 +220,51 @@ fn shownSampling(a: Allocator, sampling: ?json.Value) []const u8 {
         parts.append(a, std.fmt.allocPrint(a, "{s} {s}", .{ k, text }) catch return "greedy") catch return "greedy";
     }
     return std.mem.join(a, ", ", parts.items) catch "greedy";
+}
+
+fn loadStartupControlVectors(gpa: Allocator, io: std.Io, a: Allocator, srv: *server_mod.Server, args: cli.Args) bool {
+    if (args.control_vector.len == 0 and args.default_control_vector == null) return true;
+    const meta = srv.engine.diagnosticsMeta() orelse {
+        std.debug.print("tensorfold: --control-vector is not supported by this engine\n", .{});
+        return false;
+    };
+    const expect = diag_routes.expectationFromMeta(srv, a, meta);
+    const dir = std.Io.Dir.cwd();
+    for (args.control_vector) |raw| {
+        const pair = cvec_store.parseCliPair(raw) orelse {
+            std.debug.print("tensorfold: --control-vector '{s}': expected NAME=PATH (name must not be 'stock' or contain '@', ':', '/', '\\')\n", .{raw});
+            return false;
+        };
+        const bytes = dir.readFileAlloc(io, pair.path, gpa, .limited(256 << 20)) catch |err| {
+            std.debug.print("tensorfold: --control-vector {s}={s}: cannot read file ({s})\n", .{ pair.name, pair.path, @errorName(err) });
+            return false;
+        };
+        defer gpa.free(bytes);
+        var why: api.glp_v4.Why = .{};
+        var cv = api.glp_v4.parse(gpa, bytes, expect, &why) catch |err| {
+            const detail = if (why.text().len > 0) why.text() else @errorName(err);
+            std.debug.print("tensorfold: --control-vector {s}={s}: invalid GLP file: {s}\n", .{ pair.name, pair.path, detail });
+            return false;
+        };
+        for (cv.warnings) |w| log.line("control_vector '{s}' warning: {s}", .{ pair.name, w });
+        const entry = srv.cvecs.put(gpa, io, pair.name, cv, false) catch {
+            cv.deinit();
+            std.debug.print("tensorfold: out of memory registering control vector '{s}'\n", .{pair.name});
+            return false;
+        };
+        log.line("control_vector registered: {s} ({s}@{s}, mode={s}, rank={d}, layers={d}, alpha={d:.3}, digest={s})", .{
+            entry.name, srv.config.served_name, entry.name, entry.cv.mode.name(), entry.cv.rank, entry.cv.layers.len, entry.cv.alpha_default, entry.cv.runtime_digest[0..12],
+        });
+        entry.release();
+    }
+    if (args.default_control_vector) |def_name| {
+        srv.cvecs.setDefault(gpa, io, def_name) catch {
+            std.debug.print("tensorfold: --default-control-vector '{s}': not registered via --control-vector\n", .{def_name});
+            return false;
+        };
+        log.line("default_control_vector active: {s}", .{def_name});
+    }
+    return true;
 }
 
 test "the targets are the hard limit, or the fallbacks under an unlimited one" {

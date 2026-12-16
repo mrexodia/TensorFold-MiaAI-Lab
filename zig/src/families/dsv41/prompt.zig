@@ -1731,23 +1731,29 @@ pub fn tapRows(e: *const Engine, ch: *const Chunk, j: usize) u64 {
     return ch.taps + j * ch.cap * e.c.hidden * 2;
 }
 
-/// The head on the chunk's last row (_forward_k without all_logits): the pending MoE post, collapse_norm of the row with
-/// its pre, the head's columns (one row through the head's own group, fp32) and their gather: head_g holds the
-/// prompt's logits, the ranks' columns in rank order.
-pub fn head(e: *const Engine, ch: *Chunk) !void {
+/// The head on row `row` of the chunk: pending MoE post, collapse_norm of that row with its pre, head columns, gather into head_g.
+pub fn headRow(e: *const Engine, ch: *Chunk, row: usize) !void {
     const c = e.c;
     const n = ch.n;
+    if (row >= n) return error.BadRow;
     if (ch.pending) {
         try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, n, c.hidden);
         ch.pending = false;
     }
-    const last_h = ch.h + (n - 1) * c.hc * c.hidden * 2;
-    const last_pre = ch.pre + (n - 1) * c.hc * 4;
-    try tri_basic.collapseNorm(e.t, last_h, last_pre, e.w.norm, ch.head_x, c.eps, 1, c.hidden);
+    const row_h = ch.h + row * c.hc * c.hidden * 2;
+    const row_pre = ch.pre + row * c.hc * 4;
+    try tri_basic.collapseNorm(e.t, row_h, row_pre, e.w.norm, ch.head_x, c.eps, 1, c.hidden);
     const hl = e.w.head;
     try mmRows(e, ch, 1, hl, ch.head_x, c.hidden, ch.head_l, .fp32, hl.n);
     if (e.two) |t| return t.quarters(e, ch.head_l, ch.head_g, 1, t.hw, 4); // 2D: the vocabulary quarters, TP2's layout
     try e.comm.allGather(ch.head_l, ch.head_g, hl.n, .f32, e.s);
+}
+
+/// The head on the chunk's last row (_forward_k without all_logits): the pending MoE post, collapse_norm of the row with
+/// its pre, the head's columns (one row through the head's own group, fp32) and their gather: head_g holds the
+/// prompt's logits, the ranks' columns in rank order.
+pub fn head(e: *const Engine, ch: *Chunk) !void {
+    return headRow(e, ch, ch.n - 1);
 }
 
 /// A layer's end: the MoE's gather is pending (the next layer's attention mixes post it) and the FFN's pre_out is the

@@ -22,6 +22,7 @@ const std = @import("std");
 const lanes = @import("lanes");
 const api = @import("engine_api.zig");
 const pc = @import("prompt_cache.zig");
+const diag_ops_mod = @import("lane_host_diag.zig");
 const Allocator = std.mem.Allocator;
 const Id = api.Id;
 const Request = api.Request;
@@ -121,6 +122,9 @@ pub const LaneHost = struct {
     service_refused: u64 = 0,
     // -- restores the tier refused for capacity, asked again shortly (engine thread's; changes take the lock) --
     deferred: std.ArrayList(Defer) = .empty,
+    // -- Tier 2 diagnostics backend and queued ops (executed on engine thread when idle) --
+    diagnostics: ?api.DiagnosticsBackend = null,
+    diag_ops: diag_ops_mod.Queue = .{},
 
     const Mark = struct { at: i96, tokens: u64 };
     const full_retry_ns: i96 = std.time.ns_per_s;
@@ -243,6 +247,11 @@ pub const LaneHost = struct {
             const store = h.cache orelse return;
             const r = job.request;
             if (!cacheable(r)) return;
+            if (r.control_vector != null) {
+                // Steered requests stay strictly RAM-only (isolated via salted cache_key; never spill to disk).
+                _ = store.keep(r.cacheKey(), at, s, r.chunks);
+                return;
+            }
             const pics = r.images.len > 0; // (the tier records each picture's identity and the prompt's model ids)
             // an image span keyed by its digest (Request.cacheKey)
             _ = store.keepWith(r.cacheKey(), at, s, r.chunks, .{ .group = job.join.group, .images = pics, .media = if (pics) tierMedia(r) else &.{}, .raw = if (pics) r.prompt else &.{}, .parent = job.parent, .fork = job.fork, .lineage = job.lineage });
@@ -346,10 +355,20 @@ pub const LaneHost = struct {
         h.live_tokens.deinit(h.gpa);
         h.ready.deinit(h.gpa);
         h.loading.deinit(h.gpa);
+        diag_ops_mod.close(h);
     }
 
     pub fn engine(h: *LaneHost) Engine {
-        return .{ .ctx = h, .vtable = &.{ .info = infoFn, .submit = submitFn, .cancel = cancelFn, .status = statusFn, .memory = memoryFn, .keepalive = keepaliveFn } };
+        return .{ .ctx = h, .vtable = &.{
+            .info = infoFn,
+            .submit = submitFn,
+            .cancel = cancelFn,
+            .status = statusFn,
+            .memory = memoryFn,
+            .keepalive = keepaliveFn,
+            .diagnostics_meta = diag_ops_mod.metaFn,
+            .diagnostics_op = diag_ops_mod.call,
+        } };
     }
 
     /// The family's queue as a keepalive target, when it set one.
@@ -570,11 +589,11 @@ pub const LaneHost = struct {
         h.gpa.free(ids);
     }
 
-    fn lock(h: *LaneHost) void {
+    pub fn lock(h: *LaneHost) void {
         h.mutex.lockUncancelable(h.io);
     }
 
-    fn unlock(h: *LaneHost) void {
+    pub fn unlock(h: *LaneHost) void {
         h.mutex.unlock(h.io);
     }
 
@@ -582,7 +601,7 @@ pub const LaneHost = struct {
     fn admitOne(h: *LaneHost) bool {
         if (h.isBroken()) return false;
         h.lock();
-        if ((h.queued.items.len == 0 and h.ready.items.len == 0) or h.admitted.items.len >= h.info_.lanes) {
+        if (diag_ops_mod.hasPending(h) or (h.queued.items.len == 0 and h.ready.items.len == 0) or h.admitted.items.len >= h.info_.lanes) {
             h.unlock();
             return false;
         }
@@ -669,6 +688,7 @@ pub const LaneHost = struct {
             .chunks = r.chunks,
             .reuse = reuse,
             .images = r.images,
+            .control_vector = r.control_vector,
         }) catch {
             job.proposer.deinit();
             return h.drop(job, "out of memory");
@@ -797,6 +817,7 @@ pub const LaneHost = struct {
     fn loneFits(h: *LaneHost, job: *Job) bool {
         const r = job.request;
         const lone = h.lone orelse return false;
+        if (r.control_vector != null) return false;
         if ((r.sampling != null and !lone.sampled) or !r.drafts or r.think_budget > 0 or r.loop_guard or r.call != null or r.structure != null) return false;
         h.lock();
         defer h.unlock();
@@ -992,6 +1013,15 @@ pub const LaneHost = struct {
                 continue;
             }
             h.takeCancels();
+            h.lock();
+            const run_diag = diag_ops_mod.ready(h);
+            h.unlock();
+            if (run_diag) {
+                h.busyEnter();
+                diag_ops_mod.answer(h);
+                h.busyLeave();
+                continue;
+            }
             while (h.admitOne()) {}
             h.fillOne();
             if (h.servicing()) h.serviceLoop(); // restores, staged writes and deferred retries, between rounds and at idle
@@ -1015,7 +1045,7 @@ pub const LaneHost = struct {
                     h.unlock();
                     continue;
                 }
-                if (h.cancels.items.len == 0 and ((h.queued.items.len == 0 and h.ready.items.len == 0) or h.admitted.items.len >= h.info_.lanes)) {
+                if (h.cancels.items.len == 0 and !diag_ops_mod.hasPending(h) and ((h.queued.items.len == 0 and h.ready.items.len == 0) or h.admitted.items.len >= h.info_.lanes)) {
                     const ms: i64 = if (h.pending()) poll_ns / std.time.ns_per_ms else 100; // work in flight: poll it
                     h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }) catch {};
                 }
@@ -1125,7 +1155,7 @@ pub const LaneHost = struct {
     fn park(h: *LaneHost, job: *Job) bool {
         const store = h.cache orelse return false;
         const r = job.request;
-        if (!cacheable(r)) return false;
+        if (!cacheable(r) or r.control_vector != null) return false;
         const key = r.cacheKey();
         const now = std.Io.Clock.awake.now(h.io).toNanoseconds();
         const probe = store.probeMedia(key, r.chunks, r.images.len > 0, tierMedia(r));

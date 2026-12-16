@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const Proposer = @import("proposer.zig").Proposer;
 const Sampling = @import("sampling.zig").Sampling;
 const State = @import("depth.zig").State;
+const glp_v4 = @import("glp_v4.zig");
 
 pub const Reason = enum {
     none,
@@ -140,6 +141,8 @@ pub const Spec = struct {
     chunks: []const u32 = &.{}, // where prefill chunks start after 0 (Python's PrefillPlan); empty: the backend's step
     reuse: Reuse = .{},
     images: []const Image = &.{}, // in prompt order; the caller's until the stream is released
+    /// Optional per-request GLP control vector (borrowed, owned by caller until stream release).
+    control_vector: ?*const glp_v4.ControlVector = null,
     /// tool_choice required: the answer must open a call (null: the model may answer in text).
     call: ?struct {
         opener: u32,
@@ -179,6 +182,8 @@ pub const Stream = struct {
     chunks: []const u32,
     reuse: Reuse = .{},
     images: []const Image = &.{},
+    /// Optional per-request GLP control vector (borrowed until stream finishes).
+    control_vector: ?*const glp_v4.ControlVector = null,
     /// Prefill interleave (TF_PREFILL_INTERLEAVE_MS): the host's decode rounds for the OTHER live streams, which a
     /// backend may call between two of this stream's prompt chunks; null: the pass runs whole, as before.
     between: ?Between = null,
@@ -247,6 +252,7 @@ pub const Stream = struct {
             .chunks = spec.chunks,
             .reuse = spec.reuse,
             .images = spec.images,
+            .control_vector = spec.control_vector,
         };
         if (spec.call) |c| {
             s.gate = call_gate.Gate.afterPrompt(spec.prompt, c.opener, c.think_open, c.think_end, c.lex, c.lead, c.names, c.tail);

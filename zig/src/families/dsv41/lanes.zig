@@ -59,7 +59,7 @@ pub var logits_sha = false;
 /// shard_xfer/shard_finish, the digest checks). Both on together share one rank_wire Leader (Lanes.rw, rank 0) and
 /// one Follower a follower (PairFollower): one Tracker sees every frame of the pair. (Kind 11, the untracked spill
 /// notes of round 2, is gone: a frame of it is BadFrame.)
-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12 };
+pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12, cvec_begin = 13, cvec_layer = 14, cvec_commit = 15, cvec_select = 16, diag_fill_chunk = 17, diag_head_rows = 18 };
 
 comptime {
     std.debug.assert(@intFromEnum(Kind.rank_wire) == @import("rank_wire.zig").lanes_kind);
@@ -135,6 +135,14 @@ pub const Reader = struct {
         const v = std.mem.readInt(T, r.b[r.at..][0..n], .little);
         r.at += n;
         return v;
+    }
+
+    /// The frame's next `n` bytes as a slice.
+    pub fn bytes(r: *Reader, n: usize) ![]const u8 {
+        if (r.at + n > r.b.len) return error.ShortFrame;
+        const out = r.b[r.at..][0..n];
+        r.at += n;
+        return out;
     }
 
     /// The frame's bytes after those read.
@@ -476,6 +484,8 @@ pub const Lanes = struct {
     /// The pair's one rank_wire Leader (native.openPair: agreed with rank_identity's full fingerprint before anything
     /// spill- or shard-related crosses), shared by the spill tier and the KV parts; owned here (null: neither is on).
     rw: ?*rank_wire.Leader = null,
+    /// Tracks whether followers currently have a non-null control vector selected (avoids sending clear frames on stock paths).
+    cvec_active_on_ranks: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
@@ -807,6 +817,11 @@ pub const Lanes = struct {
         errdefer self.fill = null;
         const f = &self.fill.?;
         const seq = self.seqs[f.slot].items;
+        const prefill_cv: ?*const lanes.glp_v4.ControlVector = if (s.control_vector) |cv|
+            (if (cv.apply_scope == .decode_only) null else cv)
+        else
+            null;
+        try self.syncControlVector(prefill_cv, -1, null);
         m.fill_seq = seq;
         // a round may run before the next piece: the read-ahead done and the prompt's ids gone, as rank 1 does at its frame
         defer {
@@ -841,6 +856,8 @@ pub const Lanes = struct {
                 m.joinAhead();
                 m.fill_seq = &.{};
                 try b.run(b.ptr);
+                // Re-apply filling stream's control vector in case interleaved decode rounds changed it.
+                try self.syncControlVector(prefill_cv, -1, null);
                 m.fill_seq = seq;
             };
         }
@@ -1074,6 +1091,8 @@ pub const Lanes = struct {
         var wins: [max_streams]Win = undefined;
         try self.roundWins(windows, &ids, &wins);
         const t0 = m.now();
+        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
+        try self.syncVerifyControlVectors(windows);
         if (try self.begin(.verify)) {
             try self.wire.int(gpa, u32, @intCast(windows.len));
             for (wins[0..windows.len]) |w| try writeWin(&self.wire, gpa, w, self.kv != null);
@@ -1081,7 +1100,6 @@ pub const Lanes = struct {
         }
         const t1 = m.now();
         if (self.spill) |t| for (wins[0..windows.len]) |w| t.bump(w.base + w.start, w.base + w.start + w.ids.len);
-        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
         try m.verify(rows, self.built.absorb[0..windows.len]);
         const t2 = m.now();
         // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
@@ -1278,7 +1296,7 @@ pub const Lanes = struct {
     }
 
     /// Kept states with rows in [lo, hi) go stale (a stream writes there), `except` aside.
-    fn staleOver(self: *Lanes, lo: usize, hi: usize, except: ?*Snap) void {
+    pub fn staleOver(self: *Lanes, lo: usize, hi: usize, except: ?*Snap) void {
         for (self.snaps.items) |sn| if (sn != except and sn.base < hi and lo < sn.base + sn.at) {
             if (!sn.stale) {
                 noteStale(sn, "a stream writes over its rows");
@@ -1286,6 +1304,147 @@ pub const Lanes = struct {
             }
             sn.stale = true;
         };
+    }
+
+    /// Ensure `cv` is uploaded to GPU cache on rank 0 AND replicated to all followers.
+    fn ensureReplicatedCvec(self: *Lanes, cv: *const lanes.glp_v4.ControlVector) !*const cuda.control_vector.GpuVector {
+        const m = self.m;
+        if (m.cvec_cache.find(cv.runtime_digest)) |existing| return existing;
+        const gvec = try m.cvec_cache.getOrUpload(m.gpa, m.ctx.d, m.stream, cv);
+        const gpa = self.gpa;
+        if (try self.begin(.cvec_begin)) {
+            try self.wire.buf.appendSlice(gpa, &cv.runtime_digest);
+            try self.wire.int(gpa, u32, cv.rank);
+            try self.wire.int(gpa, u32, @intCast(cv.width));
+            try self.wire.int(gpa, u8, @intFromEnum(cv.mode));
+            try self.wire.int(gpa, u8, @intFromEnum(cv.stream_convention));
+            try self.wire.int(gpa, u8, @intFromEnum(cv.clamp));
+            try self.wire.int(gpa, u8, @intFromBool(cv.preserve_norm));
+            try self.wire.int(gpa, u8, @intFromBool(cv.is_noop));
+            try self.wire.int(gpa, u8, @intFromEnum(cv.apply_scope));
+            try self.wire.int(gpa, u32, @intCast(cv.layers.len));
+            try self.flush();
+        }
+        for (cv.layers) |l| {
+            if (try self.begin(.cvec_layer)) {
+                try self.wire.int(gpa, u32, l.layer_id);
+                try self.wire.int(gpa, u32, @bitCast(l.tau));
+                try self.wire.int(gpa, u32, @intCast(l.dirs.len));
+                try self.wire.buf.appendSlice(gpa, std.mem.sliceAsBytes(l.dirs));
+                try self.wire.int(gpa, u8, @intFromBool(l.probes != null));
+                if (l.probes) |p| try self.wire.buf.appendSlice(gpa, std.mem.sliceAsBytes(p));
+                try self.wire.int(gpa, u32, @intCast(l.alphas.len));
+                try self.wire.buf.appendSlice(gpa, std.mem.sliceAsBytes(l.alphas));
+                try self.wire.int(gpa, u8, @intFromBool(l.biases != null));
+                if (l.biases) |b| try self.wire.buf.appendSlice(gpa, std.mem.sliceAsBytes(b));
+                try self.flush();
+            }
+        }
+        if (try self.begin(.cvec_commit)) {
+            try self.flush();
+        }
+        return gvec;
+    }
+
+    /// Synchronize a single active control vector (and optional rank-0 capture plan) across all ranks.
+    pub fn syncControlVector(self: *Lanes, cv: ?*const lanes.glp_v4.ControlVector, steer_from_pos: i32, capture: ?*const cuda.control_vector.CapturePlan) !void {
+        const m = self.m;
+        const active_cv: ?*const lanes.glp_v4.ControlVector = if (cv) |c| (if (!c.is_noop) c else null) else null;
+        const gvec: ?*const cuda.control_vector.GpuVector = if (active_cv) |c| try self.ensureReplicatedCvec(c) else null;
+        if (active_cv != null or self.cvec_active_on_ranks) {
+            if (try self.begin(.cvec_select)) {
+                try self.wire.int(self.gpa, u8, 0); // single-vector mode
+                try self.wire.int(self.gpa, u8, @intFromBool(active_cv != null));
+                if (active_cv) |c| {
+                    try self.wire.buf.appendSlice(self.gpa, &c.runtime_digest);
+                    try self.wire.int(self.gpa, i32, steer_from_pos);
+                }
+                try self.flush();
+            }
+            self.cvec_active_on_ranks = active_cv != null;
+        }
+        try m.setSingleControlVector(gvec, steer_from_pos, capture);
+    }
+
+    /// Synchronize per-window control vectors for a concurrent decode verify round across all ranks.
+    fn syncVerifyControlVectors(self: *Lanes, windows: []const be.Window) !void {
+        var any_active = false;
+        for (windows) |w| if (w.stream.control_vector) |cv| if (!cv.is_noop) {
+            any_active = true;
+            break;
+        };
+        if (!any_active and !self.cvec_active_on_ranks) return;
+        var segs: [max_streams]cuda.control_vector.Hook.SegVec = undefined;
+        var digests: [max_streams]?[64]u8 = @splat(null);
+        for (windows, 0..) |w, k| {
+            const gvec: ?*const cuda.control_vector.GpuVector = if (w.stream.control_vector) |cv| blk: {
+                if (cv.is_noop) break :blk null;
+                digests[k] = cv.runtime_digest;
+                break :blk try self.ensureReplicatedCvec(cv);
+            } else null;
+            segs[k] = .{
+                .row0 = self.built.wins[k].row,
+                .rows = w.rows(),
+                .vec = gvec,
+                .steer_from_pos = -1,
+            };
+        }
+        if (try self.begin(.cvec_select)) {
+            if (!any_active) {
+                try self.wire.int(self.gpa, u8, 0);
+                try self.wire.int(self.gpa, u8, 0);
+            } else {
+                try self.wire.int(self.gpa, u8, 1); // segmented verify mode
+                try self.wire.int(self.gpa, u32, @intCast(windows.len));
+                for (0..windows.len) |k| {
+                    try self.wire.int(self.gpa, u32, @intCast(segs[k].row0));
+                    try self.wire.int(self.gpa, u32, @intCast(segs[k].rows));
+                    try self.wire.int(self.gpa, u8, @intFromBool(digests[k] != null));
+                    if (digests[k]) |dg| try self.wire.buf.appendSlice(self.gpa, &dg);
+                    try self.wire.int(self.gpa, i32, -1);
+                }
+            }
+            try self.flush();
+        }
+        self.cvec_active_on_ranks = any_active;
+        try self.m.setSegControlVectors(segs[0..windows.len]);
+    }
+
+    /// Diagnostics helper: start an isolated prompt fill on slot 0, base 0 across all ranks.
+    pub fn diagFillBegin(self: *Lanes, seq: []const i32, size: usize) !void {
+        self.staleOver(0, size, null);
+        try self.seqs[0].resize(self.gpa, seq.len);
+        @memcpy(self.seqs[0].items, seq);
+        if (self.spill) |t| t.bumpSlot(0);
+        if (try self.begin(.fill_begin)) {
+            try self.wire.int(self.gpa, u32, 0);
+            try self.wire.int(self.gpa, u64, 0);
+            try self.wire.ids(self.gpa, seq);
+            try self.flush();
+        }
+        try self.m.fillBegin(0, 0);
+        self.m.fill_seq = self.seqs[0].items;
+    }
+
+    /// Diagnostics helper: run one chunk with replay=0 and run_head=false across all ranks.
+    pub fn diagFillChunk(self: *Lanes, start: usize, n: usize) !void {
+        if (self.spill) |t| t.bump(start, start + n);
+        if (try self.begin(.diag_fill_chunk)) {
+            try self.wire.int(self.gpa, u64, start);
+            try self.wire.int(self.gpa, u32, @intCast(n));
+            try self.wire.int(self.gpa, u64, 0);
+            try self.flush();
+        }
+        _ = try self.m.fillChunkDiag(self.seqs[0].items[0 .. start + n], start, n, 0, false);
+    }
+
+    /// Diagnostics helper: notify followers to run `headRow` for each local row index in `rows`.
+    pub fn diagSendHeadRows(self: *Lanes, rows: []const u32) !void {
+        if (try self.begin(.diag_head_rows)) {
+            try self.wire.int(self.gpa, u32, @intCast(rows.len));
+            for (rows) |row| try self.wire.int(self.gpa, u32, row);
+            try self.flush();
+        }
     }
 
     /// The prompt cache's Snapshots.usable (with the spill tier): a stale, loading or ineligible state is passed over
@@ -1811,8 +1970,44 @@ pub fn followWith(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower) !vo
 /// fingerprint when the tier is on, else (TF_DS_KV_SHARD alone) round 2's shard-only hello (kv_lanes.Follower.exchange).
 pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx: ?fingerprint.Exchange) !void {
     const peer = m.peer();
-    const buf = try gpa.alloc(u8, (m.pool_cap + 1) * 4 + (1 << 16));
+    const buf = try gpa.alloc(u8, @max((m.pool_cap + 1) * 4 + (1 << 16), 8 << 20));
     defer gpa.free(buf);
+    const WireLayer = struct {
+        layer_id: u32,
+        dirs: []f32,
+        probes: ?[]f32,
+        alphas: []f32,
+        biases: ?[]f32,
+        tau: f32,
+    };
+    const PendingCvec = struct {
+        digest: [64]u8 = @splat(0),
+        rank: u32 = 0,
+        width: usize = 0,
+        mode: lanes.glp_v4.Mode = .project,
+        stream_convention: lanes.glp_v4.StreamConvention = .mean,
+        clamp: lanes.glp_v4.Clamp = .none,
+        preserve_norm: bool = false,
+        is_noop: bool = false,
+        apply_scope: lanes.glp_v4.ApplyScope = .all,
+        layers: std.ArrayList(WireLayer) = .empty,
+
+        fn reset(p: *@This(), a: std.mem.Allocator) void {
+            for (p.layers.items) |l| {
+                a.free(l.dirs);
+                if (l.probes) |pr| a.free(pr);
+                a.free(l.alphas);
+                if (l.biases) |b| a.free(b);
+            }
+            p.layers.clearRetainingCapacity();
+        }
+        fn deinit(p: *@This(), a: std.mem.Allocator) void {
+            p.reset(a);
+            p.layers.deinit(a);
+        }
+    };
+    var pending_cvec: PendingCvec = .{};
+    defer pending_cvec.deinit(gpa);
     var seqs: [max_streams]std.ArrayList(i32) = @splat(.empty);
     defer for (&seqs) |*q| q.deinit(gpa);
     var win_ids: [max_streams]std.ArrayList(i32) = @splat(.empty);
@@ -1875,13 +2070,19 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
             9 => .done,
             10 => .rank_wire,
             12 => .fill_resume,
+            13 => .cvec_begin,
+            14 => .cvec_layer,
+            15 => .cvec_commit,
+            16 => .cvec_select,
+            17 => .diag_fill_chunk,
+            18 => .diag_head_rows,
             else => return error.BadFrame,
         };
         if (try r.int(u64) != step) return error.OutOfStep;
         step += 1;
         if (spill) |sd| sd.service(std.time.ns_per_ms); // (rank 0 pumps between its primitives alike)
         // a chunk's read-ahead of the next is done before anything but that chunk (a prompt's ids may change)
-        if (kind != .fill_chunk and kind != .snap_save and kind != .snap_restore and kind != .fill_images and kind != .rank_wire) {
+        if (kind != .fill_chunk and kind != .diag_fill_chunk and kind != .diag_head_rows and kind != .cvec_begin and kind != .cvec_layer and kind != .cvec_commit and kind != .cvec_select and kind != .snap_save and kind != .snap_restore and kind != .fill_images and kind != .rank_wire) {
             m.joinAhead();
             m.fill_seq = &.{};
         }
@@ -2008,6 +2209,136 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
             },
             // one rank_wire Follower a rank, for the spill tier's and the KV parts' frames alike
             .rank_wire => try (pf orelse return error.SpillNotStarted).onFrame(peer, r.rest()), // (rank 0 runs the spill tier)
+            .cvec_begin => {
+                pending_cvec.reset(gpa);
+                @memcpy(&pending_cvec.digest, try r.bytes(64));
+                pending_cvec.rank = try r.int(u32);
+                pending_cvec.width = @intCast(try r.int(u32));
+                pending_cvec.mode = @enumFromInt(try r.int(u8));
+                pending_cvec.stream_convention = @enumFromInt(try r.int(u8));
+                pending_cvec.clamp = @enumFromInt(try r.int(u8));
+                pending_cvec.preserve_norm = (try r.int(u8)) != 0;
+                pending_cvec.is_noop = (try r.int(u8)) != 0;
+                pending_cvec.apply_scope = @enumFromInt(try r.int(u8));
+                const n_layers = try r.int(u32);
+                try pending_cvec.layers.ensureTotalCapacity(gpa, n_layers);
+            },
+            .cvec_layer => {
+                const layer_id = try r.int(u32);
+                const tau: f32 = @bitCast(try r.int(u32));
+                const dlen: usize = @intCast(try r.int(u32));
+                const dbytes = try r.bytes(dlen * 4);
+                const dirs = try gpa.alloc(f32, dlen);
+                errdefer gpa.free(dirs);
+                @memcpy(std.mem.sliceAsBytes(dirs), dbytes);
+                const has_probes = (try r.int(u8)) != 0;
+                var probes: ?[]f32 = null;
+                errdefer if (probes) |pr| gpa.free(pr);
+                if (has_probes) {
+                    const pbytes = try r.bytes(dlen * 4);
+                    const pr = try gpa.alloc(f32, dlen);
+                    @memcpy(std.mem.sliceAsBytes(pr), pbytes);
+                    probes = pr;
+                }
+                const alen: usize = @intCast(try r.int(u32));
+                const abytes = try r.bytes(alen * 4);
+                const alphas = try gpa.alloc(f32, alen);
+                errdefer gpa.free(alphas);
+                @memcpy(std.mem.sliceAsBytes(alphas), abytes);
+                const has_biases = (try r.int(u8)) != 0;
+                var biases: ?[]f32 = null;
+                errdefer if (biases) |b| gpa.free(b);
+                if (has_biases) {
+                    const bbytes = try r.bytes(alen * 4);
+                    const b = try gpa.alloc(f32, alen);
+                    @memcpy(std.mem.sliceAsBytes(b), bbytes);
+                    biases = b;
+                }
+                try pending_cvec.layers.append(gpa, .{
+                    .layer_id = layer_id,
+                    .dirs = dirs,
+                    .probes = probes,
+                    .alphas = alphas,
+                    .biases = biases,
+                    .tau = tau,
+                });
+            },
+            .cvec_commit => {
+                const UploadView = struct {
+                    layers: []const WireLayer,
+                    rank: u32,
+                    width: usize,
+                    mode: lanes.glp_v4.Mode,
+                    stream_convention: lanes.glp_v4.StreamConvention,
+                    clamp: lanes.glp_v4.Clamp,
+                    preserve_norm: bool,
+                    is_noop: bool,
+                    apply_scope: lanes.glp_v4.ApplyScope,
+                    runtime_digest: [64]u8,
+                };
+                const view: UploadView = .{
+                    .layers = pending_cvec.layers.items,
+                    .rank = pending_cvec.rank,
+                    .width = pending_cvec.width,
+                    .mode = pending_cvec.mode,
+                    .stream_convention = pending_cvec.stream_convention,
+                    .clamp = pending_cvec.clamp,
+                    .preserve_norm = pending_cvec.preserve_norm,
+                    .is_noop = pending_cvec.is_noop,
+                    .apply_scope = pending_cvec.apply_scope,
+                    .runtime_digest = pending_cvec.digest,
+                };
+                _ = try m.cvec_cache.getOrUpload(m.gpa, m.ctx.d, m.stream, view);
+                pending_cvec.reset(gpa);
+            },
+            .cvec_select => {
+                const mode = try r.int(u8);
+                if (mode == 0) {
+                    const has = (try r.int(u8)) != 0;
+                    if (!has) {
+                        m.clearControlVector();
+                    } else {
+                        var dg: [64]u8 = undefined;
+                        @memcpy(&dg, try r.bytes(64));
+                        const steer_from_pos = try r.int(i32);
+                        const gvec = m.cvec_cache.find(dg) orelse return error.UnknownControlVector;
+                        try m.setSingleControlVector(gvec, steer_from_pos, null);
+                    }
+                } else if (mode == 1) {
+                    const n_segs: usize = try r.int(u32);
+                    if (n_segs > max_streams) return error.BadFrame;
+                    var segs: [max_streams]cuda.control_vector.Hook.SegVec = undefined;
+                    for (0..n_segs) |k| {
+                        const row0: usize = try r.int(u32);
+                        const nrows: usize = try r.int(u32);
+                        const has = (try r.int(u8)) != 0;
+                        const gvec: ?*const cuda.control_vector.GpuVector = if (has) blk: {
+                            var dg: [64]u8 = undefined;
+                            @memcpy(&dg, try r.bytes(64));
+                            break :blk m.cvec_cache.find(dg) orelse return error.UnknownControlVector;
+                        } else null;
+                        const steer_from_pos = try r.int(i32);
+                        segs[k] = .{ .row0 = row0, .rows = nrows, .vec = gvec, .steer_from_pos = steer_from_pos };
+                    }
+                    try m.setSegControlVectors(segs[0..n_segs]);
+                } else return error.BadFrame;
+            },
+            .diag_fill_chunk => {
+                const start: usize = @intCast(try r.int(u64));
+                const n: usize = try r.int(u32);
+                const replay: usize = @intCast(try r.int(u64));
+                if (start + n > seqs[slot].items.len) return error.BadChunk;
+                if (m.fill_seq.len == 0) m.fill_seq = seqs[slot].items;
+                if (spill) |sd| sd.bump(fill_base + start, fill_base + start + n);
+                if (m.fillChunkDiag(seqs[slot].items[0 .. start + n], start, n, replay, false)) |_| {} else |err| try roundRefused(err);
+            },
+            .diag_head_rows => {
+                const n_rows: usize = try r.int(u32);
+                for (0..n_rows) |_| {
+                    const row: usize = try r.int(u32);
+                    m.headRow(row) catch |err| try roundRefused(err);
+                }
+            },
             .done => {
                 if (spill) |sd| {
                     const left = sd.flush(sd.flush_ns);

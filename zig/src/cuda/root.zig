@@ -23,6 +23,7 @@ pub const triton = @import("triton.zig");
 pub const aot = @import("aot.zig");
 pub const kernels = @import("kernels.zig");
 pub const segments = @import("segments.zig");
+pub const control_vector = @import("control_vector.zig");
 
 test {
     _ = @import("memory.zig");

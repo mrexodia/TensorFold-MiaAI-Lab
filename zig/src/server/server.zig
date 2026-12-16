@@ -20,6 +20,7 @@ const chunk_plan = @import("chunk_plan.zig");
 const log = @import("log.zig");
 const prepare_gate = @import("prepare_gate.zig");
 const tool_streaming = @import("tool_streaming.zig");
+const cvec_store = @import("control_vector_store.zig");
 const Value = json.Value;
 const Cx = errors.Cx;
 const Allocator = std.mem.Allocator;
@@ -63,6 +64,10 @@ pub const Config = struct {
     prepare_floor_gib: f64 = prepare_gate.default_floor_gib,
     /// TENSORFOLD_TOOL_STREAM: how a stream with tools sends its calls.
     tool_stream: tool_streaming.Mode = .live,
+    /// Model directory path on disk (for quant_sha256 provenance).
+    model_dir: []const u8 = "",
+    /// Engine version reported by /v1/diagnostics/info.
+    engine_version: []const u8 = "dev",
 };
 
 pub const Server = struct {
@@ -93,6 +98,8 @@ pub const Server = struct {
     preparing: std.atomic.Value(i64) = .init(0),
     /// Concurrent prompt preparations held under the memory floor (prepare_gate).
     gate: prepare_gate.Gate = .{},
+    /// Registered Tier 1 / Tier 2 GLP control vectors.
+    cvecs: cvec_store.Store = .{},
     arena: std.heap.ArenaAllocator,
 
     /// Reads what the template and tokenizer decide once: late system role, think markers, efforts, the forced close.
@@ -132,6 +139,7 @@ pub const Server = struct {
 
     pub fn deinit(srv: *Server) void {
         if (srv.keepalive) |k| k.stop(); // before the engine's queue goes away
+        srv.cvecs.deinit(srv.gpa);
         srv.arena.deinit();
         srv.store.deinit();
         srv.gpa.destroy(srv);

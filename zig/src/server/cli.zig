@@ -101,6 +101,9 @@ pub const flags = [_]Flag{
     .{ .name = "--learn", .kind = .store_true, .native = true },
     .{ .name = "--learn-dir", .native = true },
     .{ .name = "--learn-gib", .native = true },
+    // Tier 1 control vectors (GLP v1-v4)
+    .{ .name = "--control-vector", .kind = .append, .native = true },
+    .{ .name = "--default-control-vector", .native = true },
 };
 
 /// The variables this binary honours as the Python engine does, then the CUDA build's.
@@ -154,6 +157,8 @@ pub const Args = struct {
     spill_min_free_gib: f64 = 50, // no write leaves less free on its file system
     spill_min_tokens: u32 = 8192, // shorter kept states are not written
     spill_quota: f64 = 0, // one conversation's share of --spill-gib (0: none)
+    control_vector: []const []const u8 = &.{},
+    default_control_vector: ?[]const u8 = null,
 };
 
 /// A usage error's message (argparse's ``error:`` line); the caller exits 2.
@@ -174,6 +179,7 @@ pub fn parse(a: Allocator, argv: []const []const u8, u: *Usage) error{ Usage, Ou
     var out: Args = .{};
     var alias: std.ArrayList([]const u8) = .empty;
     var keys: std.ArrayList([]const u8) = .empty;
+    var cvecs: std.ArrayList([]const u8) = .empty;
     var model: ?[]const u8 = null;
     var i: usize = 0;
     while (i < argv.len) : (i += 1) {
@@ -201,12 +207,13 @@ pub fn parse(a: Allocator, argv: []const []const u8, u: *Usage) error{ Usage, Ou
         if (flag.native_values) |allowed| if (value) |v| for (allowed) |x| {
             if (std.mem.eql(u8, x, v)) break;
         } else return fail(u, a, "{s} {s} is not served by the native engine; serve this command with --engine python", .{ name, v });
-        try apply(a, &out, name, value, u, &alias, &keys);
+        try apply(a, &out, name, value, u, &alias, &keys, &cvecs);
     }
     out.model = model orelse return fail(u, a, "the following arguments are required: model", .{});
     if (out.spill_gib > 0 and out.spill_dir == null) return fail(u, a, "--spill-gib needs --spill-dir: a local directory for this rank's stored prompt states", .{});
     out.alias = alias.items;
     out.api_key = keys.items;
+    out.control_vector = cvecs.items;
     return out;
 }
 
@@ -225,7 +232,7 @@ fn gib(u: *Usage, a: Allocator, name: []const u8, v: []const u8) error{ Usage, O
     return g;
 }
 
-fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usage, alias: *std.ArrayList([]const u8), keys: *std.ArrayList([]const u8)) error{ Usage, OutOfMemory }!void {
+fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usage, alias: *std.ArrayList([]const u8), keys: *std.ArrayList([]const u8), cvecs: *std.ArrayList([]const u8)) error{ Usage, OutOfMemory }!void {
     const v = value orelse "";
     const is = struct {
         fn f(x: []const u8, y: []const u8) bool {
@@ -254,7 +261,7 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
         const n = try int(u, a, name, v);
         if (n < 0) return fail(u, a, "argument --compact-keep: expected a token count from 0: '{s}'", .{v});
         out.compact_keep = @intCast(n);
-    } else if (is(name, "--compact-memory")) out.compact_memory = v else if (is(name, "--parallel")) out.parallel = v else if (is(name, "--backend")) out.backend = v;
+    } else if (is(name, "--compact-memory")) out.compact_memory = v else if (is(name, "--parallel")) out.parallel = v else if (is(name, "--backend")) out.backend = v else if (is(name, "--control-vector")) try cvecs.append(a, v) else if (is(name, "--default-control-vector")) out.default_control_vector = v;
 }
 
 /// The CUDA build's --device and --segments; false for any other flag.

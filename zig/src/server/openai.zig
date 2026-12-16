@@ -17,6 +17,7 @@ const request_log = @import("request_log.zig");
 const sse = @import("sse.zig");
 const http_body = @import("http_body.zig");
 const routes = @import("routes.zig");
+const cvec_store = @import("control_vector_store.zig");
 const Server = @import("server.zig").Server;
 const Conn = @import("http_conn.zig").Conn;
 const Value = json.Value;
@@ -108,14 +109,18 @@ pub fn wrapError(a: Allocator, body: Value) Allocator.Error!Value {
     return .{ .object = o };
 }
 
-/// The id a reply names: the one asked for when this endpoint answers to it, else the served name.
+/// The id a reply names: the one asked for when this endpoint answers to it (including `<id>@<preset>` aliases), else the served name.
 pub fn replyModel(srv: *const Server, body: Value) []const u8 {
-    if (body.get("model")) |m| if (m == .string) for (srv.config.model_ids) |known| if (std.mem.eql(u8, known, m.string)) return m.string;
+    if (body.get("model")) |m| if (m == .string) {
+        const split = cvec_store.splitModelAlias(m.string);
+        for (srv.config.model_ids) |known| if (std.mem.eql(u8, known, m.string) or std.mem.eql(u8, known, split.base)) return m.string;
+    };
     return srv.config.served_name;
 }
 
 const Plan = struct {
     input: chat.Input,
+    cv_entry: ?*cvec_store.Entry = null,
     stream: bool,
     separate_usage: bool,
     policy: tool_stream.Policy,
@@ -167,8 +172,11 @@ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
         policy.single = !p.bool;
     }
     const options = body.get("stream_options");
+    const cv_entry = try srv.cvecs.resolveTier1(srv.gpa, srv.io, cx, body);
+    input.control_vector = if (cv_entry) |e| &e.cv else null;
     return .{
         .input = input,
+        .cv_entry = cv_entry,
         .stream = if (body.get("stream")) |s| s.truthy() else false,
         .separate_usage = options != null and options.? == .object and json.truthyField(options.?, "include_usage"),
         .policy = policy,
@@ -227,6 +235,7 @@ pub fn run(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool, raw:
         out.vt.reply(out.ctx, cx.status(), wrapError(a, body) catch return);
         return;
     };
+    defer if (p.cv_entry) |e| e.release();
     p.input.id = id;
     var r: Run = .{ .srv = srv, .a = a, .out = out, .is_chat = is_chat, .plan = p, .id = id, .created = std.Io.Clock.real.now(srv.io).toSeconds() };
     if (p.stream) r.stream(gone, field) else r.whole(gone, field);

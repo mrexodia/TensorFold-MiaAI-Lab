@@ -168,6 +168,7 @@ const Host = struct {
     pair: ?api.LaneHost.PairPolicy = null,
     pair_watch: ?*const fn (*anyopaque, *anyopaque, *const fn (*anyopaque, []const u8, bool) void) void = null,
     quiet: ?api.LaneHost.Quiet = null,
+    diagnostics: ?api.DiagnosticsBackend = null,
 
     fn close(p: *anyopaque) void {
         const h: *Host = @ptrCast(@alignCast(p));
@@ -218,6 +219,7 @@ const Host = struct {
         h.host.pair = h.pair;
         h.host.quiet = h.quiet;
         if (h.pair_watch) |w| w(h.family, &h.host, api.LaneHost.pairBrokenFn); // (the family's breaks reach the host)
+        if (h.diagnostics != null) h.host.diagnostics = .{ .ctx = h, .meta = diagMeta, .exec = diagExec };
         if (h.lone != null) h.host.lone = .{ .ctx = h, .run = loneRun, .sampled = true };
         // the context current on the lane thread from its start: admission reaches the device through the prompt
         // cache's tier (a restore's begin) before any backend call binds it, and the first restore after a start
@@ -235,6 +237,18 @@ const Host = struct {
     fn loneRun(p: *anyopaque, s: *lanes.Stream, hooks: api.LoneHooks) anyerror!bool {
         const x = bind(p);
         return x.lone.?(x.family, s, hooks.ctx, hooks.committed, hooks.yield);
+    }
+
+    fn diagMeta(p: *anyopaque) api.DiagnosticsMeta {
+        const x: *Host = @ptrCast(@alignCast(p));
+        const d = x.diagnostics.?;
+        return d.meta(d.ctx);
+    }
+
+    fn diagExec(p: *anyopaque, gpa: Allocator, op: *const api.DiagOp) api.DiagResult {
+        const x = bind(p);
+        const d = x.diagnostics orelse return .{ .err = "diagnostics endpoints are not supported by this engine" };
+        return d.exec(d.ctx, gpa, op);
     }
 
     /// The family's backend, each call made with the context current on the calling thread.
@@ -445,6 +459,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
     if (@hasField(@TypeOf(loaded), "quiet")) if (loaded.quiet) |q| {
         h.quiet = .{ .ctx = loaded.ctx, .check = q };
     };
+    if (@hasField(@TypeOf(loaded), "diagnostics")) h.diagnostics = loaded.diagnostics;
     // a family that keeps prompt states (its snapshots) gets the prompt cache: states at its chunk ends
     if (@hasField(@TypeOf(loaded), "snaps")) if (loaded.snaps) |sn| {
         const want: u64 = @intFromFloat((o.prompt_cache_gib orelse 0.5) * gib);

@@ -1437,7 +1437,7 @@ pub const Graphs = struct {
         }
         const start = cy.*;
         try cuda.graph.beginCapture(e.s, .thread_local);
-        stretch(e, rd, ch, cs, rings, cy, li, end, null) catch |err| {
+        stretch(e, rd, ch, cs, rings, cy, li, end, null, null) catch |err| {
             if (cuda.graph.endCapture(e.s)) |got| {
                 var x = got;
                 x.deinit();
@@ -1477,6 +1477,11 @@ pub fn endsPair(err: anyerror) bool {
 /// hashed from `seq`, the whole sequence's ids through the rows'). With `graphs` each stretch runs as its graph and a
 /// probe sees only the round's end (its logits and taps).
 pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, eh: ?*prompt.EngramHost, seq: []const i32, rows: Rows, pool_cap: usize, probe: ?Probe, graphs: ?*Graphs) !void {
+    return forwardHook(e, rd, ch, cs, rings, eh, seq, rows, pool_cap, probe, graphs, null);
+}
+
+pub fn forwardHook(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, eh: ?*prompt.EngramHost, seq: []const i32, rows: Rows, pool_cap: usize, probe: ?Probe, graphs_in: ?*Graphs, hook: ?*const cuda.control_vector.Hook) !void {
+    const graphs: ?*Graphs = if (hook != null and hook.?.anyActive()) null else graphs_in;
     const w = e.w;
     const R = rows.ids.len;
     if (R == 0 or R > e.round_rows or rows.pos.len != R) return error.BadRound;
@@ -1523,7 +1528,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         try rd.clock(e, Round.clock_wait);
         if (graphs) |g| {
             try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .mode = @intFromEnum(rd.smode) }, e, rd, ch, cs, rings, &cy, li, end);
-        } else try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
+        } else try stretch(e, rd, ch, cs, rings, &cy, li, end, probe, hook);
         try rd.clock(e, Round.clock_tail);
         if (!ahead) try engramAhead(e, eh orelse return error.NoEngramTables, seq, rows, &ah);
         ahead = true;
@@ -1537,7 +1542,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
 
 /// Layers li .. end of a round (the first stretch starts with the rows' streams, the last ends with the head), from
 /// what the stretch before left (cy), which it updates. No host step: the Engram rows are in rd.e_in already.
-fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, cy: *Carry, li: usize, end: usize, probe: ?Probe) !void {
+fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, cy: *Carry, li: usize, end: usize, probe: ?Probe, hook: ?*const cuda.control_vector.Hook) !void {
     const c = e.c;
     const w = e.w;
     const t = e.t;
@@ -1602,6 +1607,14 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try Probe.check(probe, .moe_gather, l, rd.gm);
         pending = rd.gm;
         std.mem.swap(u64, &pre, &pre_f);
+        if (hook) |hk| {
+            if (hk.activeAtLayer(@intCast(l))) {
+                try rd.joinSide(e);
+                try tri_basic.hcPost(t, rd.gm, h, rd.post, rd.comb, h, e.world, R, d);
+                pending = null;
+                _ = try hk.runBf16(e.s, @intCast(l), h, null, R, c.hc, d);
+            }
+        }
     }
     try rd.joinSide(e); // (a stretch ends joined: the post reads the side work's post and comb)
     try rd.joinPrefetch(e);

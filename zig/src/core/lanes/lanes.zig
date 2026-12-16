@@ -21,6 +21,10 @@ pub const trail = @import("trail.zig");
 pub const engine = @import("engine.zig");
 pub const fake = @import("fake.zig");
 pub const kv_parts = @import("kv_parts.zig");
+pub const glp_container = @import("glp_container.zig");
+pub const glp_v4 = @import("glp_v4.zig");
+pub const glp_safetensors = @import("glp_safetensors.zig");
+pub const diagnostics = @import("diagnostics.zig");
 
 pub const Engine = engine.Engine;
 pub const Config = config.Config;
