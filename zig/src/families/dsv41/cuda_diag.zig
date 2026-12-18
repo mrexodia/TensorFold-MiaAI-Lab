@@ -124,7 +124,11 @@ fn runCapture(ln: *lanes_mod.Lanes, gpa: Allocator, spec: diag.CaptureSpec) !dia
                 .out_dim = rw,
             };
 
-            try ln.syncControlVector(spec.control_vector, spec.steer_from_pos, if (chunk_pos_n > 0) &cap_plan else null);
+            const cap_sfp: i32 = if (spec.control_vector) |cv|
+                (if (cv.apply_scope == .decode_only) @intCast(if (prompt.len > 0) prompt.len - 1 else 0) else spec.steer_from_pos)
+            else
+                spec.steer_from_pos;
+            try ln.syncControlVector(spec.control_vector, cap_sfp, if (chunk_pos_n > 0) &cap_plan else null);
             try ln.diagFillChunk(start, n);
             start = end;
         }

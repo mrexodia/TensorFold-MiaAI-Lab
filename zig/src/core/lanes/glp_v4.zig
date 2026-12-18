@@ -1,6 +1,6 @@
-//! Full GLP v1-v4 + llama.cpp additive control-vector loader, fail-closed validator, and runtime digest.
+//! Full GLP v1-v5 + llama.cpp additive control-vector loader, fail-closed validator, and runtime digest.
 //!
-//! Implements the GLP specification (`docs/spec/GLP.md`, spec_version 1..4) and Hademarus Protocol v1
+//! Implements the GLP specification (`docs/spec/GLP.md`, spec_version 1..5) and Hademarus Protocol v1
 //! fail-closed conformance rules using `glp_container.zig` (GGUF v3).
 
 const std = @import("std");
@@ -383,10 +383,12 @@ fn applyProjectFlat(
     }
     if (preserve_norm) {
         const on = @sqrt(old_sq);
-        const nn = @max(@sqrt(new_sq), 1e-8);
-        const scale: f32 = @floatCast(on / nn);
-        if (std.math.isFinite(scale)) {
-            for (row) |*v| v.* *= scale;
+        const nn = @sqrt(new_sq);
+        if (on > 1e-6 and nn > 1e-6) {
+            const scale: f32 = @floatCast(on / nn);
+            if (std.math.isFinite(scale)) {
+                for (row) |*v| v.* *= scale;
+            }
         }
     }
 }
@@ -451,6 +453,13 @@ fn boolValue(v: gguf.Value) ?bool {
         .boolv => |b| b,
         .u8v => |x| x != 0,
         .u32v => |x| x != 0,
+        else => null,
+    };
+}
+
+fn strictBoolValue(v: gguf.Value) ?bool {
+    return switch (v) {
+        .boolv => |b| b,
         else => null,
     };
 }
@@ -596,8 +605,8 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, expect: ModelExpectation
     if (file.find("glp.spec_version") != null) {
         const v = file.num("glp.spec_version") orelse
             return refuse(why, "glp.spec_version must be an unsigned integer", .{});
-        if (v < 1 or v > 4)
-            return refuse(why, "unsupported glp.spec_version={d} (supported: 1..4)", .{v});
+        if (v < 1 or v > 5)
+            return refuse(why, "Unsupported glp.spec_version={d} (supported: 1..5)", .{v});
         spec_ver = @intCast(v);
     }
 
@@ -726,22 +735,50 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, expect: ModelExpectation
     else
         &.{};
 
-    // 10. preserve_norm & apply_scope
-    var preserve_norm = false;
-    if (file.find("controlvector.preserve_norm") orelse file.find("glp.preserve_norm")) |pv| {
-        preserve_norm = boolValue(pv) orelse return refuse(why, "controlvector.preserve_norm must be boolean", .{});
-    }
-    var apply_scope: ApplyScope = .all;
-    if ((try strictText(file, "controlvector.apply_scope", why)) orelse (try strictText(file, "glp.apply_scope", why))) |sc_raw| {
-        const sc = std.mem.trim(u8, sc_raw, " \t\r\n");
-        if (std.ascii.eqlIgnoreCase(sc, "all")) {
-            apply_scope = .all;
-        } else if (std.ascii.eqlIgnoreCase(sc, "decode_only")) {
-            apply_scope = .decode_only;
-        } else {
-            return refuse(why, "unsupported apply_scope='{s}' (expected 'all' or 'decode_only')", .{sc_raw});
+    // 10. preserve_norm & apply_scope (GLP v5 Conformance Items 17 & 18)
+    var native_pn: ?bool = null;
+    if (file.find("glp.preserve_norm")) |pv| {
+        if (spec_ver < 5) {
+            return refuse(why, "glp.preserve_norm requires glp.spec_version >= 5 (got {d})", .{spec_ver});
         }
+        native_pn = strictBoolValue(pv) orelse return refuse(why, "glp.preserve_norm must be bool", .{});
     }
+    var legacy_pn: ?bool = null;
+    if (file.find("controlvector.preserve_norm")) |pv| {
+        legacy_pn = boolValue(pv) orelse return refuse(why, "controlvector.preserve_norm must be bool", .{});
+    }
+    if (native_pn != null and legacy_pn != null and native_pn.? != legacy_pn.?) {
+        return refuse(why, "Conflicting preserve_norm: glp.preserve_norm={} != controlvector.preserve_norm={}", .{ native_pn.?, legacy_pn.? });
+    }
+    const preserve_norm = native_pn orelse legacy_pn orelse false;
+    if (preserve_norm and mode != .project) {
+        return refuse(why, "preserve_norm=true requires glp.mode='project'", .{});
+    }
+
+    const parseScope = struct {
+        fn run(raw: []const u8, key_name: []const u8, w: *Why) Error!ApplyScope {
+            const sc = std.mem.trim(u8, raw, " \t\r\n");
+            if (std.ascii.eqlIgnoreCase(sc, "all")) return .all;
+            if (std.ascii.eqlIgnoreCase(sc, "decode_only")) return .decode_only;
+            return refuse(w, "Unsupported {s}='{s}' (expected 'all' or 'decode_only')", .{ key_name, raw });
+        }
+    }.run;
+
+    var native_scope: ?ApplyScope = null;
+    if (try strictText(file, "glp.apply_scope", why)) |sc_raw| {
+        if (spec_ver < 5) {
+            return refuse(why, "glp.apply_scope requires glp.spec_version >= 5 (got {d})", .{spec_ver});
+        }
+        native_scope = try parseScope(sc_raw, "glp.apply_scope", why);
+    }
+    var legacy_scope: ?ApplyScope = null;
+    if (try strictText(file, "controlvector.apply_scope", why)) |sc_raw| {
+        legacy_scope = try parseScope(sc_raw, "controlvector.apply_scope", why);
+    }
+    if (native_scope != null and legacy_scope != null and native_scope.? != legacy_scope.?) {
+        return refuse(why, "Conflicting apply_scope: glp.apply_scope='{s}' != controlvector.apply_scope='{s}'", .{ native_scope.?.name(), legacy_scope.?.name() });
+    }
+    const apply_scope = native_scope orelse legacy_scope orelse .all;
 
     // 11. Scan tensors: direction.* and probe.*
     var dir_entries: std.ArrayList(RawTensorEntry) = .empty;
@@ -1253,4 +1290,85 @@ test "glp_v4: parse rank-2 oblique relu + biases + preserve_norm and verify runt
     defer cv_zero.deinit();
     try std.testing.expect(cv_zero.is_noop);
     try std.testing.expect(!std.mem.eql(u8, &cv.runtime_digest, &cv_zero.runtime_digest));
+}
+
+test "glp_v5: spec_version, strict bool, conflict checks, add+preserve_norm, and norm floor" {
+    const a = std.testing.allocator;
+    const v0 = [_]f32{ 1, 0, 0, 0 };
+    const dims = [_]u64{4};
+    var sha_h: std.crypto.hash.sha2.Sha256 = .init(.{});
+    sha_h.update(std.mem.sliceAsBytes(&v0));
+    var digest: [32]u8 = undefined;
+    sha_h.final(&digest);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const tensors = [_]gguf.OutTensor{
+        .{ .name = "direction.2", .dims = &dims, .kind = gguf.f32_type, .data = std.mem.sliceAsBytes(&v0) },
+    };
+    const expect: ModelExpectation = .{ .hidden_size = 4, .num_streams = 1, .num_layers = 8 };
+
+    const helper = struct {
+        fn buildAndParse(alloc: std.mem.Allocator, sv: u32, mode_s: []const u8, extra: []const gguf.Entry, exp: ModelExpectation, hhex: []const u8, ts: []const gguf.OutTensor, why: *Why) !ControlVector {
+            var list: std.ArrayList(gguf.Entry) = .empty;
+            defer list.deinit(alloc);
+            try list.appendSlice(alloc, &.{
+                .{ .key = "general.architecture", .value = .{ .string = "controlvector" } },
+                .{ .key = "glp.spec_version", .value = .{ .u32v = sv } },
+                .{ .key = "glp.mode", .value = .{ .string = mode_s } },
+                .{ .key = "glp.hook_point", .value = .{ .string = residual_site } },
+                .{ .key = "glp.content_sha256", .value = .{ .string = hhex } },
+            });
+            try list.appendSlice(alloc, extra);
+            const buf = try gguf.write(alloc, list.items, ts);
+            defer alloc.free(buf);
+            return parse(alloc, buf, exp, why);
+        }
+    };
+
+    // Valid v5 with native keys + matching legacy aliases
+    var why: Why = .{};
+    var ok_cv = try helper.buildAndParse(a, 5, "project", &.{
+        .{ .key = "glp.apply_scope", .value = .{ .string = "decode_only" } },
+        .{ .key = "controlvector.apply_scope", .value = .{ .string = "decode_only" } },
+        .{ .key = "glp.preserve_norm", .value = .{ .boolv = true } },
+        .{ .key = "controlvector.preserve_norm", .value = .{ .boolv = true } },
+    }, expect, &hex, &tensors, &why);
+    defer ok_cv.deinit();
+    try std.testing.expectEqual(@as(u32, 5), ok_cv.spec_version);
+    try std.testing.expectEqual(ApplyScope.decode_only, ok_cv.apply_scope);
+    try std.testing.expect(ok_cv.preserve_norm);
+
+    // Norm floor <= 1e-6 skips rescale cleanly (no NaN/Inf)
+    var tiny = [_]f32{ 1e-7, 0, 0, 0 };
+    ok_cv.applyCpu(&tiny, 1, 1, 4, 2);
+    for (tiny) |x| try std.testing.expect(std.math.isFinite(x));
+
+    // Zero-edit (orthogonal vector) is untouched
+    var orth = [_]f32{ 0, 3, 4, 0 };
+    ok_cv.applyCpu(&orth, 1, 1, 4, 2);
+    try std.testing.expectEqual(@as(f32, 3), orth[1]);
+    try std.testing.expectEqual(@as(f32, 4), orth[2]);
+
+    // Fail-closed matrix
+    const BadCase = struct { sv: u32, mode_s: []const u8, extra: []const gguf.Entry };
+    const bads = [_]BadCase{
+        .{ .sv = 4, .mode_s = "project", .extra = &.{.{ .key = "glp.apply_scope", .value = .{ .string = "all" } }} },
+        .{ .sv = 4, .mode_s = "project", .extra = &.{.{ .key = "glp.preserve_norm", .value = .{ .boolv = false } }} },
+        .{ .sv = 6, .mode_s = "project", .extra = &.{} },
+        .{ .sv = 5, .mode_s = "project", .extra = &.{.{ .key = "glp.apply_scope", .value = .{ .string = "prefill_only" } }} },
+        .{ .sv = 5, .mode_s = "project", .extra = &.{.{ .key = "glp.preserve_norm", .value = .{ .u32v = 1 } }} },
+        .{ .sv = 5, .mode_s = "project", .extra = &.{.{ .key = "glp.preserve_norm", .value = .{ .string = "true" } }} },
+        .{ .sv = 5, .mode_s = "add", .extra = &.{.{ .key = "glp.preserve_norm", .value = .{ .boolv = true } }} },
+        .{ .sv = 5, .mode_s = "project", .extra = &.{
+            .{ .key = "glp.apply_scope", .value = .{ .string = "decode_only" } },
+            .{ .key = "controlvector.apply_scope", .value = .{ .string = "all" } },
+        } },
+        .{ .sv = 5, .mode_s = "project", .extra = &.{
+            .{ .key = "glp.preserve_norm", .value = .{ .boolv = true } },
+            .{ .key = "controlvector.preserve_norm", .value = .{ .boolv = false } },
+        } },
+    };
+    for (bads) |bc| {
+        why = .{};
+        try std.testing.expectError(error.BadControlVector, helper.buildAndParse(a, bc.sv, bc.mode_s, bc.extra, expect, &hex, &tensors, &why));
+    }
 }

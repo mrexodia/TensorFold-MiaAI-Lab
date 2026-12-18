@@ -823,7 +823,11 @@ pub fn logprobs(srv: *Server, conn: *Conn, a: Allocator) void {
     }
 
     const cv_ptr: ?*const glp_v4.ControlVector = if (cv_entry) |e| &e.cv else null;
-    const steer_from: i32 = if (cv_ptr) |cv| (if (cv.apply_scope == .decode_only) @intCast(prompt_ids.len) else 0) else 0;
+    const steer_from: i32 = if (cv_ptr) |cv| blk: {
+        if (cv.apply_scope != .decode_only) break :blk 0;
+        if (cont_ids.len == 0 and include_prompt_nll and prompt_ids.len >= 2) break :blk 0;
+        break :blk @intCast(if (prompt_ids.len > 0) prompt_ids.len - 1 else 0);
+    } else 0;
 
     const spec: diag_api.LogprobsSpec = .{
         .tokens = full_tokens,

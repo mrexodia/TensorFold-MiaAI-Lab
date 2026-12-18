@@ -1,4 +1,4 @@
-// Pure-FP32 GLP v1-v4 / llama.cpp control-vector apply and post-layer residual capture kernels.
+// Pure-FP32 GLP v1-v5 / llama.cpp control-vector apply and post-layer residual capture kernels.
 // Supports BF16 and FP32 residual streams, optional pending delta materialization (h = h + r),
 // single/mean/per_stream/concat stream conventions, rank up to 64, oblique probes, affine biases,
 // ReLU + tau half-space clamping, FP64-accumulated norm preservation, and decode_only gating.
@@ -212,9 +212,10 @@ __device__ void apply_impl(
             const double tot_old = block_sum_f64(old_sq, s_d1);
             const double tot_new = block_sum_f64(new_sq, s_d2);
             const double on = sqrt(tot_old);
-            const double nn = fmax(sqrt(tot_new), 1e-8);
-            const float scale = (float)(on / nn);
-            const bool ok_scale = isfinite(scale);
+            const double nn = sqrt(tot_new);
+            const double ratio = (on > 1e-6 && nn > 1e-6) ? (on / nn) : 1.0;
+            const bool ok_scale = (on > 1e-6 && nn > 1e-6) && isfinite(ratio);
+            const float scale = ok_scale ? (float)ratio : 1.0f;
             for (int c = tid; c < width; c += NT) {
                 const float orig = load_elem<T>(h_row, c);
                 float delta = 0.0f;
@@ -276,9 +277,10 @@ __device__ void apply_impl(
                 const double tot_old = block_sum_f64(old_sq, s_d1);
                 const double tot_new = block_sum_f64(new_sq, s_d2);
                 const double on = sqrt(tot_old);
-                const double nn = fmax(sqrt(tot_new), 1e-8);
-                const float scale = (float)(on / nn);
-                const bool ok_scale = isfinite(scale);
+                const double nn = sqrt(tot_new);
+                const double ratio = (on > 1e-6 && nn > 1e-6) ? (on / nn) : 1.0;
+                const bool ok_scale = (on > 1e-6 && nn > 1e-6) && isfinite(ratio);
+                const float scale = ok_scale ? (float)ratio : 1.0f;
                 for (int c = tid; c < hidden; c += NT) {
                     const float orig = load_elem<T>(hs, c);
                     float delta = 0.0f;
@@ -340,9 +342,10 @@ __device__ void apply_impl(
             const double tot_old = block_sum_f64(old_sq, s_d1);
             const double tot_new = block_sum_f64(new_sq, s_d2);
             const double on = sqrt(tot_old);
-            const double nn = fmax(sqrt(tot_new), 1e-8);
-            const float scale = (float)(on / nn);
-            const bool ok_scale = isfinite(scale);
+            const double nn = sqrt(tot_new);
+            const double ratio = (on > 1e-6 && nn > 1e-6) ? (on / nn) : 1.0;
+            const bool ok_scale = (on > 1e-6 && nn > 1e-6) && isfinite(ratio);
+            const float scale = ok_scale ? (float)ratio : 1.0f;
             for (int c = tid; c < hidden; c += NT) {
                 const float orig = load_elem<T>(hs, c);
                 float delta = 0.0f;

@@ -817,11 +817,12 @@ pub const Lanes = struct {
         errdefer self.fill = null;
         const f = &self.fill.?;
         const seq = self.seqs[f.slot].items;
-        const prefill_cv: ?*const lanes.glp_v4.ControlVector = if (s.control_vector) |cv|
-            (if (cv.apply_scope == .decode_only) null else cv)
-        else
-            null;
-        try self.syncControlVector(prefill_cv, -1, null);
+        const prefill_sfp: i32 = if (s.control_vector) |cv| blk: {
+            if (cv.apply_scope != .decode_only) break :blk -1;
+            const total_len = f.base + f.len;
+            break :blk @intCast(if (total_len > 0) total_len - 1 else 0);
+        } else -1;
+        try self.syncControlVector(s.control_vector, prefill_sfp, null);
         m.fill_seq = seq;
         // a round may run before the next piece: the read-ahead done and the prompt's ids gone, as rank 1 does at its frame
         defer {
