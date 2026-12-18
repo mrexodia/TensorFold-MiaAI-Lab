@@ -858,7 +858,7 @@ pub const Lanes = struct {
                 m.fill_seq = &.{};
                 try b.run(b.ptr);
                 // Re-apply filling stream's control vector in case interleaved decode rounds changed it.
-                try self.syncControlVector(prefill_cv, -1, null);
+                try self.syncControlVector(s.control_vector, prefill_sfp, null);
                 m.fill_seq = seq;
             };
         }
